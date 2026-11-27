@@ -19,8 +19,16 @@ export interface StorageStatus {
   maxUploadSizeMb: number;
 }
 
+export interface StorageConnectionTestResult {
+  tested: boolean;
+  ok: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
 export interface IStorageService {
   getStatus(): StorageStatus;
+  testConnection(): Promise<StorageConnectionTestResult>;
   computeSha256(buffer: Buffer): string;
   storeOriginalFile(params: {
     buffer: Buffer;
@@ -63,6 +71,53 @@ class GoogleCloudStorageService implements IStorageService {
       bucketNameConfigured: Boolean(this.bucketName),
       maxUploadSizeMb: this.maxUploadSizeMb,
     };
+  }
+
+  async testConnection(): Promise<StorageConnectionTestResult> {
+    if (!this.storage || !this.bucketName) {
+      return {
+        tested: false,
+        ok: false,
+        error: 'Bucket GCS não configurado (GCS_BUCKET_NAME ausente).',
+      };
+    }
+
+    const startedAt = Date.now();
+    try {
+      const bucket = this.storage.bucket(this.bucketName);
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error('Tempo limite excedido ao consultar o bucket GCS.')), 5000);
+      });
+      const [exists] = await Promise.race([bucket.exists(), timeoutPromise]);
+      const latencyMs = Date.now() - startedAt;
+
+      if (!exists) {
+        return {
+          tested: true,
+          ok: false,
+          latencyMs,
+          error: 'O bucket configurado não foi encontrado ou não está acessível pelas credenciais atuais.',
+        };
+      }
+
+      return {
+        tested: true,
+        ok: true,
+        latencyMs,
+      };
+    } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : 'Falha desconhecida ao acessar o GCS.';
+      const safeMessage = rawMessage.includes('Could not load the default credentials')
+        ? 'Credenciais GCP ausentes (Application Default Credentials / GOOGLE_APPLICATION_CREDENTIALS).'
+        : rawMessage.slice(0, 180);
+
+      return {
+        tested: true,
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        error: safeMessage,
+      };
+    }
   }
 
   computeSha256(buffer: Buffer): string {

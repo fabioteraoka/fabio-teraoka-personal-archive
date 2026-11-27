@@ -62,6 +62,39 @@ export interface SystemStatus {
   };
 }
 
+export type DiagnosticStatus =
+  | 'not_configured'
+  | 'configured'
+  | 'connected'
+  | 'error'
+  | 'not_tested';
+
+export interface EnvVarRequirement {
+  name: string;
+  scope: 'server' | 'client';
+  present: boolean;
+  required: boolean;
+}
+
+export interface IntegrationDiagnostic {
+  id: 'postgresql' | 'firebase_auth' | 'gcs_storage' | 'ai_api' | 'backup';
+  name: string;
+  status: DiagnosticStatus;
+  testedAt: string | null;
+  summary: string;
+  blocker: string | null;
+  nextAction: string | null;
+  requiredVars: EnvVarRequirement[];
+  metrics: Array<{ label: string; value: string }>;
+  canLiveTest: boolean;
+}
+
+export interface DiagnosticsReport {
+  generatedAt: string;
+  liveTested: boolean;
+  integrations: IntegrationDiagnostic[];
+}
+
 export interface AuthenticatedUser {
   id: string;
   firebaseUid: string;

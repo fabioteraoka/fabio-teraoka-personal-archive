@@ -1,5 +1,6 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
+import { z } from 'zod';
 import { requireAdmin, type AuthenticatedRequest } from '../authorization/requireAdmin.ts';
 import { getServerConfig } from '../config/env.ts';
 import { getMigrationStatus, runMigrations } from '../database/migrator.ts';
@@ -37,6 +38,7 @@ import {
   listSources,
   updateDocument,
 } from '../repositories/sourceDocumentRepository.ts';
+import { runIntegrationDiagnostics } from '../services/diagnosticsService.ts';
 import { IMPORTER_REGISTRY, processSourceImport } from '../services/importService.ts';
 import {
   CategoryInputSchema,
@@ -136,10 +138,19 @@ function devBypassDataGuard(req: AuthenticatedRequest, res: Response, next: Next
       res.json({ applied: [], pending: [], devBypassProtected: true });
       return;
     }
+    if (req.path === '/admin/diagnostics') {
+      next();
+      return;
+    }
     if (EMPTY_LIST_PATHS_IN_BYPASS.has(req.path)) {
       res.json({ items: [], devBypassProtected: true });
       return;
     }
+  }
+
+  if (req.method === 'POST' && req.path === '/admin/diagnostics/test') {
+    next();
+    return;
   }
 
   res.status(403).json({
@@ -755,7 +766,61 @@ privateRoutes.post('/shares/:id/revoke', requireDatabase, async (req: Authentica
   }
 });
 
-// Administração (Logs e Migrations)
+// Administração (Diagnóstico, Logs e Migrations)
+const DiagnosticsTestSchema = z.object({
+  target: z.enum(['postgresql', 'firebase_auth', 'gcs_storage', 'ai_api', 'backup']).optional(),
+});
+
+privateRoutes.get('/admin/diagnostics', async (req: AuthenticatedRequest, res) => {
+  try {
+    const report = await runIntegrationDiagnostics({
+      liveTest: false,
+      isDevBypass: Boolean(req.isDevBypass),
+    });
+    res.json(report);
+  } catch (err) {
+    console.error('[Diagnostics] Erro:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DIAGNOSTICS_ERROR', message: 'Erro ao coletar diagnóstico das integrações.' });
+  }
+});
+
+privateRoutes.post('/admin/diagnostics/test', async (req: AuthenticatedRequest, res) => {
+  const parsed = DiagnosticsTestSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Alvo de diagnóstico inválido.' });
+    return;
+  }
+
+  try {
+    const report = await runIntegrationDiagnostics({
+      liveTest: true,
+      target: parsed.data.target,
+      isDevBypass: Boolean(req.isDevBypass),
+    });
+
+    if (!req.isDevBypass && isDatabaseConfigured()) {
+      try {
+        await recordAuditLog({
+          actorUserId: isDbId(req.authUser?.id),
+          actorEmail: req.authUser?.email,
+          action: 'admin.diagnostics_test',
+          resourceType: 'system',
+          summary: parsed.data.target
+            ? `Teste real de integração executado para "${parsed.data.target}".`
+            : 'Teste real completo de integrações externas executado.',
+        });
+      } catch {
+        // Não interromper retorno do diagnóstico caso o schema ainda não tenha audit_logs
+      }
+    }
+
+    res.json(report);
+  } catch (err) {
+    console.error('[Diagnostics] Erro no teste:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DIAGNOSTICS_ERROR', message: 'Falha ao executar teste das integrações.' });
+  }
+});
+
 privateRoutes.get('/admin/audit-logs', requireDatabase, async (_req, res) => {
   try {
     const items = await listAuditLogs(100);

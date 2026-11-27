@@ -7,13 +7,23 @@ export interface AppServerConfig {
   appUrl: string;
   databaseUrl: string | null;
   firebaseProjectId: string | null;
+  firebaseClientVars: {
+    apiKey: boolean;
+    authDomain: boolean;
+    projectId: boolean;
+    appId: boolean;
+  };
   firebaseClientConfigured: boolean;
   adminFirebaseUid: string | null;
   adminEmail: string | null;
   devAuthBypass: boolean;
   storageDriver: string;
   gcsBucketName: string | null;
+  googleCredentialsConfigured: boolean;
   maxUploadSizeMb: number;
+  geminiApiKeyConfigured: boolean;
+  backupEnabled: boolean;
+  backupDestinationConfigured: boolean;
 }
 
 function cleanEnv(value: string | undefined): string | null {
@@ -48,12 +58,18 @@ export function getServerConfig(): AppServerConfig {
     cleanEnv(process.env.FIREBASE_PROJECT_ID) ??
     cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID);
 
-  const firebaseClientConfigured = Boolean(
-    cleanEnv(process.env.VITE_FIREBASE_API_KEY) &&
-      cleanEnv(process.env.VITE_FIREBASE_AUTH_DOMAIN) &&
-      cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID) &&
-      cleanEnv(process.env.VITE_FIREBASE_APP_ID)
-  );
+  const firebaseClientVars = {
+    apiKey: Boolean(cleanEnv(process.env.VITE_FIREBASE_API_KEY)),
+    authDomain: Boolean(cleanEnv(process.env.VITE_FIREBASE_AUTH_DOMAIN)),
+    projectId: Boolean(cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID)),
+    appId: Boolean(cleanEnv(process.env.VITE_FIREBASE_APP_ID)),
+  };
+
+  const firebaseClientConfigured =
+    firebaseClientVars.apiKey &&
+    firebaseClientVars.authDomain &&
+    firebaseClientVars.projectId &&
+    firebaseClientVars.appId;
 
   const parsedMaxMb = Number.parseInt(process.env.MAX_UPLOAD_SIZE_MB ?? '50', 10);
 
@@ -64,12 +80,17 @@ export function getServerConfig(): AppServerConfig {
     appUrl: cleanEnv(process.env.APP_URL) ?? 'http://localhost:3000',
     databaseUrl: cleanEnv(process.env.DATABASE_URL),
     firebaseProjectId,
+    firebaseClientVars,
     firebaseClientConfigured,
     adminFirebaseUid: cleanEnv(process.env.ADMIN_FIREBASE_UID),
     adminEmail: cleanEnv(process.env.ADMIN_EMAIL)?.toLowerCase() ?? null,
     devAuthBypass: isDevAuthBypassAllowed(),
     storageDriver: cleanEnv(process.env.STORAGE_DRIVER) ?? 'gcs',
     gcsBucketName: cleanEnv(process.env.GCS_BUCKET_NAME),
+    googleCredentialsConfigured: Boolean(cleanEnv(process.env.GOOGLE_APPLICATION_CREDENTIALS)),
     maxUploadSizeMb: Number.isFinite(parsedMaxMb) && parsedMaxMb > 0 ? Math.min(parsedMaxMb, 250) : 50,
+    geminiApiKeyConfigured: Boolean(cleanEnv(process.env.GEMINI_API_KEY)),
+    backupEnabled: cleanEnv(process.env.BACKUP_ENABLED) === 'true',
+    backupDestinationConfigured: Boolean(cleanEnv(process.env.BACKUP_DESTINATION)),
   };
 }
