@@ -765,7 +765,7 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       name: 'BACKUP_RUNNER_TOKEN',
       scope: 'server' as const,
       present: config.backupRunnerTokenConfigured,
-      required: false,
+      required: true,
     },
   ];
 
@@ -780,18 +780,18 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       name: 'Backup',
       status: 'not_configured',
       testedAt: null,
-      summary: 'Estratégia automatizada de backup (PostgreSQL + GCS) ainda não configurada.',
+      summary:
+        'Apenas o endpoint receptor de relatórios existe no backend; executor externo, agendamento e política de backup não estão configurados.',
       blocker:
-        'BACKUP_ENABLED não está ativado e BACKUP_DESTINATION (destino independente) não foi definido.',
+        'BACKUP_ENABLED, BACKUP_DESTINATION (destino independente), executor externo (pg_dump + rsync GCS) e agendamento ainda não estão configurados.',
       nextAction:
-        'Configurar bucket independente com retenção/versionamento, habilitar backups no Neon e definir BACKUP_ENABLED=true e BACKUP_DESTINATION.',
+        'Configurar bucket/repositório independente, definir BACKUP_ENABLED=true, BACKUP_DESTINATION, BACKUP_RUNNER_TOKEN e implantar o executor agendado externo.',
       requiredVars,
       metrics: [
-        { label: 'Política automatizada', value: 'Desabilitada' },
-        { label: 'Destino independente', value: 'Não definido' },
-        { label: 'Retenção / Versionamento', value: `${config.backupRetentionDays}d · ${config.backupVersioningEnabled ? 'Ativo' : 'Desativado'}` },
-        { label: 'Último backup concluído', value: 'Nenhum backup concluído' },
-        { label: 'Último teste de restauração', value: 'Nenhum teste registrado' },
+        { label: 'Registro de backup (endpoint)', value: 'Receptor implementado (não executa backup)' },
+        { label: 'Executor externo e agendamento', value: 'Não configurados' },
+        { label: 'Execução efetiva', value: 'Nenhuma execução confirmada' },
+        { label: 'Restauração comprovada', value: 'Nenhum teste comprovado' },
       ],
       canLiveTest: false,
     };
@@ -804,16 +804,15 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       name: 'Backup',
       status: 'configured',
       testedAt: null,
-      summary: `Configuração de backup incompleta (falta ${missing}).`,
-      blocker: `Variável obrigatória ausente ou desativada: ${missing}.`,
-      nextAction: `Definir ${missing} e executar a primeira rotina automatizada com verificação de manifest SHA-256.`,
+      summary: `Configuração parcial (falta ${missing}); executor externo e agendamento ainda precisam ser configurados.`,
+      blocker: `Variável obrigatória ausente (${missing}) e ausência de execução efetiva por executor externo agendado.`,
+      nextAction: `Definir ${missing} e BACKUP_RUNNER_TOKEN, configurar o job agendado (PostgreSQL + GCS) e comprovar uma restauração isolada.`,
       requiredVars,
       metrics: [
-        { label: 'Política automatizada', value: config.backupEnabled ? 'Habilitada' : 'Desabilitada' },
-        { label: 'Destino independente', value: config.backupDestinationConfigured ? 'Definido' : 'Não definido' },
-        { label: 'Retenção / Versionamento', value: `${config.backupRetentionDays}d · ${config.backupVersioningEnabled ? 'Ativo' : 'Desativado'}` },
-        { label: 'Último backup concluído', value: 'Configuração incompleta' },
-        { label: 'Último teste de restauração', value: 'Não verificado' },
+        { label: 'Registro de backup (endpoint)', value: 'Receptor implementado (não executa backup)' },
+        { label: 'Executor externo e agendamento', value: 'Pendentes de configuração externa' },
+        { label: 'Execução efetiva', value: 'Configuração incompleta' },
+        { label: 'Restauração comprovada', value: 'Não verificada' },
       ],
       canLiveTest: false,
     };
@@ -832,11 +831,10 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
         'Alterar BACKUP_DESTINATION para um bucket e/ou região independente do armazenamento primário.',
       requiredVars,
       metrics: [
-        { label: 'Política automatizada', value: 'Habilitada' },
+        { label: 'Registro de backup (endpoint)', value: 'Receptor implementado' },
         { label: 'Destino independente', value: 'Conflito com bucket primário' },
-        { label: 'Retenção / Versionamento', value: `${config.backupRetentionDays}d · ${config.backupVersioningEnabled ? 'Ativo' : 'Desativado'}` },
-        { label: 'Último backup concluído', value: 'Inválido (destino não independente)' },
-        { label: 'Último teste de restauração', value: 'Bloqueado' },
+        { label: 'Execução efetiva', value: 'Inválida (destino não independente)' },
+        { label: 'Restauração comprovada', value: 'Bloqueada' },
       ],
       canLiveTest: false,
     };
@@ -848,18 +846,18 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       name: 'Backup',
       status: 'configured',
       testedAt: null,
-      summary: 'Variáveis de backup configuradas (histórico real protegido no modo DEV_AUTH_BYPASS).',
+      summary:
+        'Variáveis de política definidas, mas executor externo e agendamento precisam ser verificados com autenticação real (endpoint receptor não comprova operação).',
       blocker:
-        'Consulta às execuções reais (backup_runs), testes de restauração e alertas exige autenticação Firebase.',
+        'Consulta às execuções efetivas (backup_runs), comprovações de restauração e alertas exige autenticação Google via Firebase.',
       nextAction:
-        'Autenticar-se via Google para inspecionar o histórico real de backups, alertas e restaurações.',
+        'Autenticar-se via Google, configurar o executor externo agendado e validar um ciclo completo de backup e restauração.',
       requiredVars,
       metrics: [
-        { label: 'Política automatizada', value: 'Habilitada' },
-        { label: 'Destino independente', value: 'Definido' },
-        { label: 'Retenção / Versionamento', value: `${config.backupRetentionDays}d · ${config.backupVersioningEnabled ? 'Ativo' : 'Desativado'}` },
-        { label: 'Último backup concluído', value: 'Ocultado em modo bypass' },
-        { label: 'Último teste de restauração', value: 'Ocultado em modo bypass' },
+        { label: 'Registro de backup (endpoint)', value: 'Receptor implementado (não operacional sozinho)' },
+        { label: 'Executor externo e agendamento', value: 'Pendentes de verificação externa' },
+        { label: 'Execução efetiva', value: 'Ocultada em modo bypass' },
+        { label: 'Restauração comprovada', value: 'Ocultada em modo bypass' },
       ],
       canLiveTest: false,
     };
@@ -871,15 +869,17 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       name: 'Backup',
       status: 'error',
       testedAt: null,
-      summary: 'Backup habilitado, mas PostgreSQL não está conectado para consultar execuções reais.',
-      blocker: 'Sem PostgreSQL conectado não é possível validar backup_runs, checksums nem alertas.',
-      nextAction: 'Conectar DATABASE_URL e aplicar a migration 003.',
+      summary:
+        'Política configurada, mas PostgreSQL não está conectado para distinguir execuções efetivas de restaurações comprovadas.',
+      blocker:
+        'Sem PostgreSQL conectado não há registro persistido de execuções efetivas nem de restaurações isoladas.',
+      nextAction: 'Conectar DATABASE_URL, aplicar a migration 003 e configurar o executor externo agendado.',
       requiredVars,
       metrics: [
-        { label: 'Política automatizada', value: 'Habilitada' },
-        { label: 'Destino independente', value: 'Definido' },
-        { label: 'Último backup concluído', value: 'Indisponível (sem PostgreSQL)' },
-        { label: 'Último teste de restauração', value: 'Indisponível (sem PostgreSQL)' },
+        { label: 'Registro de backup (endpoint)', value: 'Indisponível sem PostgreSQL' },
+        { label: 'Executor externo e agendamento', value: 'Pendentes de configuração externa' },
+        { label: 'Execução efetiva', value: 'Indisponível' },
+        { label: 'Restauração comprovada', value: 'Indisponível' },
       ],
       canLiveTest: false,
     };
@@ -890,10 +890,21 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       getLastCompletedBackupRun(),
       getLastBackupRestoreTest(),
       listBackupAlerts(false),
-      listBackupRuns(1),
+      listBackupRuns(10),
     ]);
 
     const latestRun = recentRuns[0] ?? null;
+    const hasScheduledRun = recentRuns.some(
+      (run) =>
+        run.trigger_type === 'scheduled' &&
+        (run.status === 'completed' || run.status === 'verified')
+    );
+    const hasExternalRun = recentRuns.some(
+      (run) =>
+        (run.trigger_type === 'external_runner' || run.trigger_type === 'scheduled') &&
+        (run.status === 'completed' || run.status === 'verified')
+    );
+
     const nowMs = Date.now();
     const ageHours = lastCompleted?.completed_at
       ? (nowMs - new Date(lastCompleted.completed_at).getTime()) / (1000 * 60 * 60)
@@ -901,73 +912,113 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
     const rpoExceeded = ageHours !== null && ageHours > config.backupMaxAgeHours;
 
     const lastCompletedText = lastCompleted?.completed_at
-      ? `${formatDateTimePtBr(lastCompleted.completed_at)} (${lastCompleted.backup_scope})`
-      : 'Nenhum backup concluído';
+      ? `${formatDateTimePtBr(lastCompleted.completed_at)} (${lastCompleted.backup_scope} · ${lastCompleted.trigger_type})`
+      : 'Nenhuma execução efetiva confirmada';
 
     const lastRestoreText = lastRestoreTest
-      ? `${formatDateTimePtBr(lastRestoreTest.tested_at)} · ${lastRestoreTest.status === 'passed' ? 'Aprovado' : 'Falhou'}`
-      : 'Nenhum teste registrado';
+      ? `${formatDateTimePtBr(lastRestoreTest.tested_at)} · ${
+          lastRestoreTest.status === 'passed' && lastRestoreTest.integrity_verified
+            ? 'Comprovada com integridade'
+            : 'Falhou ou sem integridade'
+        }`
+      : 'Nenhuma restauração comprovada';
+
+    const runnerLabel = hasScheduledRun
+      ? 'Ativo (agendado reportado)'
+      : hasExternalRun
+        ? 'Execução externa manual (agendamento pendente)'
+        : 'Pendente (executor externo e agendamento não configurados)';
 
     const metrics = [
-      { label: 'Política automatizada', value: 'Habilitada' },
-      { label: 'Destino independente', value: 'Definido' },
+      { label: 'Registro de backup (endpoint)', value: 'Receptor disponível (/api/integrations/backup/report)' },
+      { label: 'Executor externo e agendamento', value: runnerLabel },
+      { label: 'Execução efetiva', value: lastCompletedText },
+      { label: 'Restauração comprovada', value: lastRestoreText },
       {
         label: 'Retenção / Versionamento',
         value: `${config.backupRetentionDays}d · ${config.backupVersioningEnabled ? 'Ativo' : 'Desativado'}`,
       },
-      { label: 'Último backup concluído', value: lastCompletedText },
-      { label: 'Último teste de restauração', value: lastRestoreText },
       { label: 'Alertas abertos', value: String(openAlerts.length) },
     ];
 
-    if (openAlerts.length > 0 || latestRun?.status === 'failed' || lastRestoreTest?.status === 'failed' || rpoExceeded) {
+    if (
+      openAlerts.length > 0 ||
+      latestRun?.status === 'failed' ||
+      lastRestoreTest?.status === 'failed' ||
+      rpoExceeded
+    ) {
       const reasons: string[] = [];
       if (openAlerts.length > 0) reasons.push(`${openAlerts.length} alerta(s) aberto(s): ${openAlerts[0].message}`);
       if (latestRun?.status === 'failed') reasons.push('Última execução de backup falhou.');
       if (lastRestoreTest?.status === 'failed') reasons.push('Último teste de restauração isolada falhou.');
-      if (rpoExceeded) reasons.push(`RPO excedido (> ${config.backupMaxAgeHours}h desde o último backup concluído).`);
+      if (rpoExceeded) reasons.push(`RPO excedido (> ${config.backupMaxAgeHours}h desde a última execução efetiva).`);
 
       return {
         id: 'backup',
         name: 'Backup',
         status: 'error',
         testedAt: new Date().toISOString(),
-        summary: 'Estratégia configurada com pendência crítica ou falha ativa de backup/restauração.',
+        summary: 'Pendência crítica ou falha ativa entre execução efetiva e restauração isolada.',
         blocker: reasons.join(' '),
         nextAction:
-          'Investigar os alertas na aba "Backup e restauração", executar novo backup com manifest SHA-256 e validar restauração isolada.',
+          'Corrigir alertas na aba "Backup e restauração", executar novo backup externo com manifest SHA-256 e comprovar restauração isolada.',
         requiredVars,
         metrics,
         canLiveTest: true,
       };
     }
 
-    if (!lastCompleted) {
+    if (!lastCompleted || !hasExternalRun) {
       return {
         id: 'backup',
         name: 'Backup',
         status: 'not_tested',
         testedAt: new Date().toISOString(),
-        summary: 'Política de backup configurada, porém ainda sem nenhuma execução concluída com checksum.',
-        blocker: 'Nenhuma execução com status completed/verified e manifest_sha256 foi registrada em backup_runs.',
+        summary:
+          'Endpoint de registro pronto, mas o executor externo e o agendamento ainda precisam ser configurados e executados.',
+        blocker:
+          'Nenhuma execução efetiva de backup gerada por executor externo (pg_dump + rsync GCS) com manifest_sha256 foi confirmada.',
         nextAction:
-          'Executar a rotina inicial de backup (PostgreSQL + GCS) e registrar o resultado via runner ou painel.',
+          'Configurar o executor externo e o agendador (Cloud Scheduler / cron), definir BACKUP_RUNNER_TOKEN e concluir a primeira execução efetiva.',
         requiredVars,
         metrics,
         canLiveTest: true,
       };
     }
 
-    if (!lastRestoreTest || !lastRestoreTest.integrity_verified) {
+    if (!hasScheduledRun) {
       return {
         id: 'backup',
         name: 'Backup',
         status: 'configured',
         testedAt: new Date().toISOString(),
-        summary: `Último backup concluído em ${formatDateTimePtBr(lastCompleted.completed_at!)}, aguardando teste periódico de restauração.`,
-        blocker: 'Ainda não há teste de restauração em ambiente isolado com integridade verificada.',
+        summary:
+          'Execução efetiva pontual registrada, porém o agendamento automático periódico ainda não foi comprovado.',
+        blocker:
+          'Ainda não há execução recorrente (trigger_type=scheduled) comprovando o funcionamento automático do agendador externo.',
         nextAction:
-          'Executar um teste de restauração em ambiente isolado e registrar a verificação de integridade.',
+          'Configurar o agendamento automático externo (Cloud Scheduler) e confirmar a execução periódica + teste de restauração isolada.',
+        requiredVars,
+        metrics,
+        canLiveTest: true,
+      };
+    }
+
+    if (
+      !lastRestoreTest ||
+      lastRestoreTest.status !== 'passed' ||
+      !lastRestoreTest.integrity_verified
+    ) {
+      return {
+        id: 'backup',
+        name: 'Backup',
+        status: 'configured',
+        testedAt: new Date().toISOString(),
+        summary: `Execução efetiva concluída em ${formatDateTimePtBr(lastCompleted.completed_at!)}, mas ainda sem restauração comprovada em ambiente isolado.`,
+        blocker:
+          'Ter um arquivo de backup registrado não comprova recuperação: falta teste de restauração aprovado com integridade verificada.',
+        nextAction:
+          'Executar restauração real do PostgreSQL e dos objetos do GCS em ambiente isolado e registrar a comprovação.',
         requiredVars,
         metrics,
         canLiveTest: true,
@@ -979,7 +1030,7 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       name: 'Backup',
       status: 'connected',
       testedAt: new Date().toISOString(),
-      summary: `Backup dentro do RPO (${config.backupMaxAgeHours}h), integridade SHA-256 e restauração isolada comprovadas.`,
+      summary: `Execução efetiva agendada dentro do RPO (${config.backupMaxAgeHours}h), integridade SHA-256 e restauração isolada comprovadas.`,
       blocker: null,
       nextAction: null,
       requiredVars,
@@ -992,13 +1043,14 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       name: 'Backup',
       status: 'error',
       testedAt: new Date().toISOString(),
-      summary: 'Erro ao consultar tabelas reais de backup no PostgreSQL.',
+      summary: 'Erro ao consultar registros de backup no PostgreSQL.',
       blocker: sanitizeDatabaseError(err),
       nextAction: 'Executar a migration 003 (backup_runs, backup_restore_tests e backup_alerts).',
       requiredVars,
       metrics: [
-        { label: 'Política automatizada', value: 'Habilitada' },
-        { label: 'Último backup concluído', value: 'Erro de consulta' },
+        { label: 'Registro de backup (endpoint)', value: 'Erro de consulta' },
+        { label: 'Executor externo e agendamento', value: 'Pendentes de verificação' },
+        { label: 'Execução efetiva', value: 'Erro de consulta' },
       ],
       canLiveTest: true,
     };

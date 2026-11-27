@@ -1,7 +1,12 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { requireAdmin, type AuthenticatedRequest } from '../authorization/requireAdmin.ts';
+import {
+  isDatabaseUuid,
+  requireAdmin,
+  requireSyncedDatabaseUser,
+  type AuthenticatedRequest,
+} from '../authorization/requireAdmin.ts';
 import { getServerConfig } from '../config/env.ts';
 import { getMigrationStatus, runMigrations } from '../database/migrator.ts';
 import { isDatabaseConfigured } from '../database/pool.ts';
@@ -69,9 +74,10 @@ import {
   validateUploadedFile,
 } from '../validators/schemas.ts';
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-function requireDatabase(_req: Request, res: Response, next: NextFunction): void {
+function requireDatabaseConnectionOnly(_req: Request, res: Response, next: NextFunction): void {
   if (!isDatabaseConfigured()) {
     res.status(503).json({
       error: 'DATABASE_NOT_CONFIGURED',
@@ -82,6 +88,8 @@ function requireDatabase(_req: Request, res: Response, next: NextFunction): void
   }
   next();
 }
+
+const requireDatabase = requireSyncedDatabaseUser;
 
 function getUploadMiddleware() {
   const { maxUploadSizeMb } = getServerConfig();
@@ -94,9 +102,8 @@ function getUploadMiddleware() {
   });
 }
 
-function isDbId(id: string | undefined): string | null {
-  if (!id) return null;
-  return UUID_REGEX.test(id) ? id : null;
+function isDbId(id: string | null | undefined): string | null {
+  return isDatabaseUuid(id);
 }
 
 export const privateRoutes = Router();
@@ -170,6 +177,8 @@ function devBypassDataGuard(req: AuthenticatedRequest, res: Response, next: Next
           versioningEnabled: cfg.backupVersioningEnabled,
           maxAgeHours: cfg.backupMaxAgeHours,
           runnerTokenConfigured: cfg.backupRunnerTokenConfigured,
+          externalRunnerConfigured: false,
+          schedulerConfigured: false,
         },
         lastCompletedBackup: null,
         lastRestoreTest: null,
@@ -424,9 +433,20 @@ privateRoutes.post('/imports/upload', requireDatabase, (req: AuthenticatedReques
       }
     }
 
+    const ownerDbId = isDbId(req.authUser?.id);
+    if (!ownerDbId) {
+      res.status(503).json({
+        error: 'USER_SYNC_FAILED',
+        message:
+          req.userSyncError ??
+          'Não foi possível sincronizar o usuário autenticado no PostgreSQL antes da importação.',
+      });
+      return;
+    }
+
     try {
       const result = await processSourceImport({
-        ownerUserId: isDbId(req.authUser?.id) ?? req.authUser!.id,
+        ownerUserId: ownerDbId,
         actorEmail: req.authUser!.email,
         sourceKind: parsed.data.source_kind,
         title: parsed.data.title,
@@ -1093,7 +1113,7 @@ privateRoutes.get('/admin/audit-logs', requireDatabase, async (_req, res) => {
   }
 });
 
-privateRoutes.get('/admin/migrations', requireDatabase, async (_req, res) => {
+privateRoutes.get('/admin/migrations', requireDatabaseConnectionOnly, async (_req, res) => {
   try {
     const status = await getMigrationStatus();
     res.json(status);
@@ -1103,16 +1123,20 @@ privateRoutes.get('/admin/migrations', requireDatabase, async (_req, res) => {
   }
 });
 
-privateRoutes.post('/admin/migrations/run', requireDatabase, async (req: AuthenticatedRequest, res) => {
+privateRoutes.post('/admin/migrations/run', requireDatabaseConnectionOnly, async (req: AuthenticatedRequest, res) => {
   try {
     const result = await runMigrations();
-    await recordAuditLog({
-      actorUserId: isDbId(req.authUser?.id),
-      actorEmail: req.authUser?.email,
-      action: 'admin.migrations_run',
-      resourceType: 'system',
-      summary: `Migrations executadas: ${result.executed.length} aplicadas (${result.alreadyApplied} anteriores).`,
-    });
+    try {
+      await recordAuditLog({
+        actorUserId: isDbId(req.authUser?.id),
+        actorEmail: req.authUser?.email,
+        action: 'admin.migrations_run',
+        resourceType: 'system',
+        summary: `Migrations executadas: ${result.executed.length} aplicadas (${result.alreadyApplied} anteriores).`,
+      });
+    } catch {
+      // Caso audit_logs ainda não esteja disponível ou o usuário seja sincronizado na sequência
+    }
     res.json(result);
   } catch (err) {
     console.error('[Migrations] Erro ao executar:', err instanceof Error ? err.message : err);

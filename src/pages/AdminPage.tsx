@@ -860,6 +860,39 @@ export function AdminPage() {
             <ErrorState message={backupError} onRetry={() => void loadBackupOverview()} />
           ) : backupOverview ? (
             <>
+              <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-950 dark:border-amber-900/50 dark:bg-amber-950/20 dark:text-amber-200">
+                <p className="font-semibold">
+                  Separação entre registro, execução efetiva e restauração comprovada
+                </p>
+                <p className="mt-1 leading-relaxed">
+                  O endpoint <code className="font-mono">POST /api/integrations/backup/report</code> atua apenas como receptor de auditoria e alertas. Ele não executa backups sozinho: o{' '}
+                  <strong>executor externo</strong> (dump do PostgreSQL + espelhamento dos originais do GCS para bucket independente) e o{' '}
+                  <strong>agendamento periódico</strong> ainda precisam ser configurados fora da aplicação.
+                </p>
+                <div className="mt-3 grid gap-2 border-t border-amber-200/80 pt-3 dark:border-amber-900/40 sm:grid-cols-3">
+                  <div>
+                    <span className="font-semibold">1. Registro de backup</span>
+                    <p className="mt-0.5 text-[11px] opacity-90">
+                      Endpoint receptor e tabelas <code className="font-mono">backup_runs</code> /{' '}
+                      <code className="font-mono">backup_alerts</code>.
+                    </p>
+                  </div>
+                  <div>
+                    <span className="font-semibold">2. Execução efetiva</span>
+                    <p className="mt-0.5 text-[11px] opacity-90">
+                      Cópia real (<code className="font-mono">pg_dump</code> +{' '}
+                      <code className="font-mono">gcloud storage rsync</code>) em destino independente com SHA-256.
+                    </p>
+                  </div>
+                  <div>
+                    <span className="font-semibold">3. Restauração comprovada</span>
+                    <p className="mt-0.5 text-[11px] opacity-90">
+                      Teste periódico via <code className="font-mono">pg_restore</code> em branch isolado + validação dos objetos GCS.
+                    </p>
+                  </div>
+                </div>
+              </section>
+
               <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0F1623]">
                   <span className="text-xs text-slate-500">Política e RPO</span>
@@ -867,33 +900,90 @@ export function AdminPage() {
                     {backupOverview.policy.enabled ? 'Habilitada' : 'Desabilitada'} ·{' '}
                     {backupOverview.policy.maxAgeHours}h
                   </p>
-                </div>
-                <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0F1623]">
-                  <span className="text-xs text-slate-500">Retenção e Versionamento</span>
-                  <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                    {backupOverview.policy.retentionDays} dias ·{' '}
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Retenção {backupOverview.policy.retentionDays}d ·{' '}
                     {backupOverview.policy.versioningEnabled ? 'Versionado' : 'Sem versionamento'}
                   </p>
                 </div>
                 <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0F1623]">
-                  <span className="text-xs text-slate-500">Último backup concluído</span>
+                  <span className="text-xs text-slate-500">Executor externo e agendamento</span>
+                  <p className="mt-1 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {backupOverview.policy.schedulerConfigured
+                      ? 'Agendamento reportado'
+                      : backupOverview.policy.externalRunnerConfigured
+                        ? 'Executor sem agendamento'
+                        : 'Configuração pendente'}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Endpoint receptor não executa rotinas sozinho
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0F1623]">
+                  <span className="text-xs text-slate-500">Execução efetiva</span>
                   <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                     {backupOverview.lastCompletedBackup?.completed_at
                       ? formatDateTimeBR(backupOverview.lastCompletedBackup.completed_at)
                       : devAuthBypass
                         ? 'Ocultado no bypass'
-                        : 'Nenhum'}
+                        : 'Nenhuma confirmada'}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Exige artifact + manifest_sha256
                   </p>
                 </div>
                 <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0F1623]">
-                  <span className="text-xs text-slate-500">Último teste de restauração</span>
+                  <span className="text-xs text-slate-500">Restauração comprovada</span>
                   <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                     {backupOverview.lastRestoreTest
-                      ? `${formatDateTimeBR(backupOverview.lastRestoreTest.tested_at)} (${backupOverview.lastRestoreTest.status === 'passed' ? 'OK' : 'Falhou'})`
+                      ? `${formatDateTimeBR(backupOverview.lastRestoreTest.tested_at)} (${
+                          backupOverview.lastRestoreTest.status === 'passed' &&
+                          backupOverview.lastRestoreTest.integrity_verified
+                            ? 'Comprovada'
+                            : 'Falhou'
+                        })`
                       : devAuthBypass
                         ? 'Ocultado no bypass'
-                        : 'Nenhum'}
+                        : 'Nenhuma comprovada'}
                   </p>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Validação periódica em ambiente isolado
+                  </p>
+                </div>
+              </section>
+
+              <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#0F1623]">
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Procedimento real de backup e restauração (PostgreSQL + GCS)
+                </h4>
+                <div className="mt-3 grid gap-4 text-xs text-slate-600 dark:text-slate-300 md:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <p className="font-medium text-slate-900 dark:text-slate-100">
+                      Execução externa recomendada (Cloud Run Job + Cloud Scheduler)
+                    </p>
+                    <p>
+                      1. Exportar PostgreSQL/Neon com <code className="font-mono">pg_dump --format=custom --no-owner --no-acl</code> e gerar hash SHA-256 do dump.
+                    </p>
+                    <p>
+                      2. Espelhar arquivos originais do bucket primário (<code className="font-mono">GCS_BUCKET_NAME</code>) para bucket independente (<code className="font-mono">BACKUP_DESTINATION</code>) com versionamento e retenção mínima configurada.
+                    </p>
+                    <p>
+                      3. Reportar o resultado autenticado (<code className="font-mono">BACKUP_RUNNER_TOKEN</code>) com <code className="font-mono">manifest_sha256</code> para <code className="font-mono">POST /api/integrations/backup/report</code>.
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <p className="font-medium text-slate-900 dark:text-slate-100">
+                      Teste periódico de restauração em ambiente isolado
+                    </p>
+                    <p>
+                      1. Criar branch/banco isolado no Neon e restaurar o dump com <code className="font-mono">pg_restore --clean --if-exists --no-owner</code>.
+                    </p>
+                    <p>
+                      2. Conferir checksums SHA-256, contagem de tabelas críticas (<code className="font-mono">sources</code>, <code className="font-mono">documents</code>, <code className="font-mono">conversations</code>) e leitura de amostras do bucket secundário.
+                    </p>
+                    <p>
+                      3. Registrar o resultado (aprovado ou falha) em <code className="font-mono">backup_restore_tests</code> sem alterar o ambiente de produção. Documentação completa em <code className="font-mono">docs/BACKUP_E_RESTAURACAO.md</code>.
+                    </p>
+                  </div>
                 </div>
               </section>
 

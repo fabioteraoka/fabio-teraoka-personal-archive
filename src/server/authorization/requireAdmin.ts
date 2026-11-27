@@ -5,10 +5,33 @@ import { isFirebaseServerConfigured, verifyFirebaseIdToken } from '../authentica
 import { getServerConfig, type AppServerConfig } from '../config/env.ts';
 import { isDatabaseConfigured, query } from '../database/pool.ts';
 
+export const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isDatabaseUuid(value: string | null | undefined): string | null {
+  if (!value) return null;
+  return UUID_REGEX.test(value) ? value : null;
+}
+
 export interface AuthenticatedRequest extends Request {
   authUser?: AuthenticatedUser;
   isDevBypass?: boolean;
   verifiedByIdToken?: boolean;
+  userSyncError?: string;
+}
+
+export class UserSyncError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UserSyncError';
+  }
+}
+
+export class UserInactiveError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UserInactiveError';
+  }
 }
 
 export interface TokenEvaluationResult {
@@ -23,7 +46,7 @@ export function evaluateDecodedAdminToken(
   decoded: Pick<DecodedIdToken, 'uid' | 'email' | 'email_verified' | 'firebase'>,
   config: Pick<AppServerConfig, 'adminFirebaseUid' | 'adminEmail'>
 ): TokenEvaluationResult {
-  const tokenEmail = decoded.email?.toLowerCase() ?? null;
+  const tokenEmail = decoded.email?.trim().toLowerCase() ?? null;
   const provider = decoded.firebase?.sign_in_provider;
 
   if (provider !== 'google.com') {
@@ -36,7 +59,17 @@ export function evaluateDecodedAdminToken(
     };
   }
 
-  if (decoded.email && decoded.email_verified === false) {
+  if (!tokenEmail) {
+    return {
+      allowed: false,
+      statusCode: 403,
+      error: 'EMAIL_REQUIRED',
+      message: 'A conta Google autenticada não forneceu um endereço de e-mail válido.',
+      email: null,
+    };
+  }
+
+  if (decoded.email_verified === false) {
     return {
       allowed: false,
       statusCode: 403,
@@ -52,8 +85,7 @@ export function evaluateDecodedAdminToken(
   const uidMatches = uidConfigured ? decoded.uid === config.adminFirebaseUid : true;
   const emailMatches = emailConfigured ? tokenEmail === config.adminEmail : true;
 
-  const authorized =
-    (uidConfigured || emailConfigured) && uidMatches && emailMatches;
+  const authorized = (uidConfigured || emailConfigured) && uidMatches && emailMatches;
 
   if (!authorized) {
     return {
@@ -72,15 +104,27 @@ export interface RequireAdminDependencies {
   getConfig?: () => AppServerConfig;
   isServerConfigured?: () => boolean;
   verifyToken?: (idToken: string) => Promise<DecodedIdToken>;
-  syncUser?: (decoded: DecodedIdToken, tokenEmail: string | null) => Promise<string>;
+  syncUser?: (decoded: DecodedIdToken, tokenEmail: string | null) => Promise<string | null>;
 }
 
-async function defaultSyncUser(decoded: DecodedIdToken, tokenEmail: string | null): Promise<string> {
+async function defaultSyncUser(
+  decoded: DecodedIdToken,
+  tokenEmail: string | null
+): Promise<string | null> {
+  // Sem PostgreSQL configurado, nenhum UUID existe — nunca utilizar Firebase UID como UUID.
   if (!isDatabaseConfigured()) {
-    return decoded.uid;
+    return null;
   }
+
+  if (!tokenEmail) {
+    throw new UserSyncError(
+      'Não foi possível sincronizar o usuário no PostgreSQL porque a conta não informou e-mail válido.'
+    );
+  }
+
+  let row: { id: string; role: 'owner' | 'admin'; is_active: boolean } | undefined;
   try {
-    const upserted = await query<{ id: string; role: 'owner' | 'admin' }>(
+    const upserted = await query<{ id: string; role: 'owner' | 'admin'; is_active: boolean }>(
       `INSERT INTO users (firebase_uid, email, display_name, photo_url, role, last_login_at)
        VALUES ($1, $2, $3, $4, 'owner', NOW())
        ON CONFLICT (firebase_uid) DO UPDATE SET
@@ -89,14 +133,31 @@ async function defaultSyncUser(decoded: DecodedIdToken, tokenEmail: string | nul
          photo_url = COALESCE(EXCLUDED.photo_url, users.photo_url),
          last_login_at = NOW(),
          updated_at = NOW()
-       RETURNING id, role`,
-      [decoded.uid, tokenEmail ?? `${decoded.uid}@unknown`, decoded.name ?? null, decoded.picture ?? null]
+       RETURNING id, role, is_active`,
+      [decoded.uid, tokenEmail, decoded.name ?? null, decoded.picture ?? null]
     );
-    return upserted.rows[0]?.id ?? decoded.uid;
+    row = upserted.rows[0];
   } catch (dbErr) {
-    console.warn('[Auth] Aviso ao sincronizar usuário no PostgreSQL:', dbErr instanceof Error ? dbErr.message : dbErr);
-    return decoded.uid;
+    console.warn(
+      '[Auth] Falha ao sincronizar usuário no PostgreSQL:',
+      dbErr instanceof Error ? dbErr.message : dbErr
+    );
+    throw new UserSyncError(
+      'Falha ao sincronizar o usuário autenticado no PostgreSQL. Operações no banco foram bloqueadas por segurança.'
+    );
   }
+
+  if (!row || !isDatabaseUuid(row.id)) {
+    throw new UserSyncError(
+      'A sincronização do usuário no PostgreSQL não retornou um identificador UUID válido.'
+    );
+  }
+
+  if (row.is_active === false) {
+    throw new UserInactiveError('Esta conta está desativada neste arquivo.');
+  }
+
+  return row.id;
 }
 
 export function createRequireAdminMiddleware(deps: RequireAdminDependencies = {}) {
@@ -119,6 +180,7 @@ export function createRequireAdminMiddleware(deps: RequireAdminDependencies = {}
       req.isDevBypass = true;
       req.verifiedByIdToken = false;
       req.authUser = undefined;
+      req.userSyncError = undefined;
       next();
       return;
     }
@@ -157,40 +219,104 @@ export function createRequireAdminMiddleware(deps: RequireAdminDependencies = {}
       return;
     }
 
+    let decoded: DecodedIdToken;
     try {
-      const decoded = await verifyToken(token);
-      const evaluation = evaluateDecodedAdminToken(decoded, config);
-
-      if (!evaluation.allowed) {
-        res.status(evaluation.statusCode ?? 403).json({
-          error: evaluation.error ?? 'FORBIDDEN',
-          message: evaluation.message ?? 'Acesso negado.',
-        });
-        return;
-      }
-
-      const tokenEmail = evaluation.email ?? null;
-      const userId = await syncUser(decoded, tokenEmail);
-
-      req.isDevBypass = false;
-      req.verifiedByIdToken = true;
-      req.authUser = {
-        id: userId,
-        firebaseUid: decoded.uid,
-        email: tokenEmail ?? '',
-        displayName: decoded.name ?? null,
-        photoUrl: decoded.picture ?? null,
-        role: 'owner',
-      };
-
-      next();
+      decoded = await verifyToken(token);
     } catch {
       res.status(401).json({
         error: 'INVALID_TOKEN',
         message: 'Sessão inválida ou expirada. Faça login novamente com sua conta Google.',
       });
+      return;
     }
+
+    const evaluation = evaluateDecodedAdminToken(decoded, config);
+    if (!evaluation.allowed) {
+      res.status(evaluation.statusCode ?? 403).json({
+        error: evaluation.error ?? 'FORBIDDEN',
+        message: evaluation.message ?? 'Acesso negado.',
+      });
+      return;
+    }
+
+    const tokenEmail = evaluation.email ?? '';
+    let dbUserId: string | null = null;
+    let userSyncError: string | undefined;
+
+    try {
+      const synced = await syncUser(decoded, tokenEmail);
+      if (synced !== null) {
+        const validUuid = isDatabaseUuid(synced);
+        if (!validUuid) {
+          userSyncError =
+            'Identificador de usuário inválido retornado pela sincronização no PostgreSQL.';
+        } else {
+          dbUserId = validUuid;
+        }
+      }
+    } catch (syncErr) {
+      if (syncErr instanceof UserInactiveError) {
+        res.status(403).json({
+          error: 'USER_INACTIVE',
+          message: syncErr.message,
+        });
+        return;
+      }
+      userSyncError =
+        syncErr instanceof Error
+          ? syncErr.message
+          : 'Falha ao sincronizar o usuário autorizado no PostgreSQL.';
+    }
+
+    req.isDevBypass = false;
+    req.verifiedByIdToken = true;
+    req.userSyncError = userSyncError;
+    req.authUser = {
+      id: dbUserId,
+      firebaseUid: decoded.uid,
+      email: tokenEmail,
+      displayName: decoded.name ?? null,
+      photoUrl: decoded.picture ?? null,
+      role: 'owner',
+    };
+
+    next();
   };
 }
 
+export function createRequireSyncedDatabaseUser(
+  checkDbConfigured: () => boolean = isDatabaseConfigured
+) {
+  return function requireSyncedDatabaseUserMiddleware(
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ): void {
+    if (!checkDbConfigured()) {
+      res.status(503).json({
+        error: 'DATABASE_NOT_CONFIGURED',
+        message:
+          'O banco PostgreSQL (Neon) ainda não está configurado. Defina DATABASE_URL nas variáveis de ambiente do servidor.',
+      });
+      return;
+    }
+
+    if (!req.isDevBypass) {
+      const dbUserId = isDatabaseUuid(req.authUser?.id);
+      if (req.userSyncError || !dbUserId) {
+        res.status(503).json({
+          error: 'USER_SYNC_FAILED',
+          message:
+            req.userSyncError ??
+            'Não foi possível sincronizar o usuário autenticado no PostgreSQL. Operação bloqueada para evitar referências inválidas.',
+        });
+        return;
+      }
+    }
+
+    next();
+  };
+}
+
+export const requireSyncedDatabaseUser = createRequireSyncedDatabaseUser();
 export const requireAdmin = createRequireAdminMiddleware();

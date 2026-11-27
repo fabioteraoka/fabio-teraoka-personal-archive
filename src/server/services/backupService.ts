@@ -237,6 +237,17 @@ export async function getBackupOverview(): Promise<BackupOverview> {
     listBackupAlerts(false),
   ]);
 
+  const hasExternalRun = runs.some(
+    (run) =>
+      (run.trigger_type === 'external_runner' || run.trigger_type === 'scheduled') &&
+      (run.status === 'completed' || run.status === 'verified')
+  );
+  const hasScheduledRun = runs.some(
+    (run) =>
+      run.trigger_type === 'scheduled' &&
+      (run.status === 'completed' || run.status === 'verified')
+  );
+
   return {
     policy: {
       enabled: config.backupEnabled,
@@ -245,6 +256,8 @@ export async function getBackupOverview(): Promise<BackupOverview> {
       versioningEnabled: config.backupVersioningEnabled,
       maxAgeHours: config.backupMaxAgeHours,
       runnerTokenConfigured: config.backupRunnerTokenConfigured,
+      externalRunnerConfigured: config.backupRunnerTokenConfigured && hasExternalRun,
+      schedulerConfigured: hasScheduledRun,
     },
     lastCompletedBackup,
     lastRestoreTest,

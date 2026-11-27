@@ -100,7 +100,7 @@ export interface ImportServiceDeps {
 
 export async function processSourceImport(
   params: {
-    ownerUserId: string;
+    ownerUserId: string | null;
     actorEmail: string;
     sourceKind: SourceKind;
     title: string;

@@ -5,31 +5,39 @@ import type { Request, Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import {
   createRequireAdminMiddleware,
-  evaluateDecodedAdminToken,
+  createRequireSyncedDatabaseUser,
+  UserSyncError,
   type AuthenticatedRequest,
-} from '../src/server/authorization/requireAdmin.ts';
-import type { AppServerConfig } from '../src/server/config/env.ts';
+} from '../../src/server/authorization/requireAdmin.ts';
+import type { AppServerConfig } from '../../src/server/config/env.ts';
 import {
   generatePlaintextApiKey,
   ingestExternalAiPayload,
   reviewAiIngestionItem,
   type AiIngestionServiceDeps,
-} from '../src/server/services/aiIngestionService.ts';
+} from '../../src/server/services/aiIngestionService.ts';
 import {
   recordBackupExecution,
   recordBackupRestoreDrill,
-  verifyBackupRunnerToken,
   type BackupServiceDeps,
-} from '../src/server/services/backupService.ts';
-import { processSourceImport } from '../src/server/services/importService.ts';
-import { executeStorageProbe, type IStorageService } from '../src/server/storage/StorageService.ts';
+} from '../../src/server/services/backupService.ts';
+import { processSourceImport } from '../../src/server/services/importService.ts';
+import type { IStorageService } from '../../src/server/storage/StorageService.ts';
 import type {
   AiIngestionQueueItem,
   BackupAlert,
   BackupRestoreTest,
   BackupRun,
   SourceRecord,
-} from '../src/types/archive.ts';
+} from '../../src/types/archive.ts';
+
+/**
+ * Testes de integração de middlewares e fluxos de serviço em memória.
+ * IMPORTANTE: Estes testes não utilizam nem comprovam conexão real com Neon PostgreSQL,
+ * Firebase Authentication ou Google Cloud Storage em ambiente externo.
+ */
+
+const VALID_OWNER_DB_UUID = '11111111-1111-4111-8111-111111111111';
 
 function makeTestConfig(overrides: Partial<AppServerConfig> = {}): AppServerConfig {
   return {
@@ -41,7 +49,7 @@ function makeTestConfig(overrides: Partial<AppServerConfig> = {}): AppServerConf
     firebaseProjectId: 'test-project',
     firebaseClientVars: { apiKey: true, authDomain: true, projectId: true, appId: true },
     firebaseClientConfigured: true,
-    adminFirebaseUid: 'owner-uid-1',
+    adminFirebaseUid: 'owner-firebase-uid-1',
     adminEmail: 'fteraoka@gmail.com',
     devAuthBypass: false,
     storageDriver: 'gcs',
@@ -77,23 +85,23 @@ function makeMockRes() {
 }
 
 // ============================================================================
-// 1. Firebase Authentication & ID Token verification tests
+// 1. Integração Auth Middleware + Sincronização UUID no PostgreSQL
 // ============================================================================
 
-test('Firebase Auth: valida token Google do administrador autorizado', async () => {
+test('[Integração] Auth Middleware: valida ID Token Google e vincula UUID real do PostgreSQL', async () => {
   const cfg = makeTestConfig();
   const middleware = createRequireAdminMiddleware({
     getConfig: () => cfg,
     isServerConfigured: () => true,
     verifyToken: async () =>
       ({
-        uid: 'owner-uid-1',
+        uid: 'owner-firebase-uid-1',
         email: 'fteraoka@gmail.com',
         email_verified: true,
         name: 'Fábio Teraoka',
         firebase: { sign_in_provider: 'google.com', identities: {} },
       }) as unknown as DecodedIdToken,
-    syncUser: async () => 'db-user-uuid-1',
+    syncUser: async () => VALID_OWNER_DB_UUID,
   });
 
   const req = { headers: { authorization: 'Bearer valid-token' } } as AuthenticatedRequest;
@@ -107,51 +115,76 @@ test('Firebase Auth: valida token Google do administrador autorizado', async () 
   assert.equal(nextCalled, true);
   assert.equal(req.verifiedByIdToken, true);
   assert.equal(req.isDevBypass, false);
-  assert.equal(req.authUser?.email, 'fteraoka@gmail.com');
-  assert.equal(req.authUser?.id, 'db-user-uuid-1');
+  assert.equal(req.authUser?.id, VALID_OWNER_DB_UUID);
+  assert.equal(req.authUser?.firebaseUid, 'owner-firebase-uid-1');
+  assert.equal(req.userSyncError, undefined);
 });
 
-test('Firebase Auth: rejeita provedor não-Google, e-mail não verificado e conta não autorizada', () => {
-  const cfg = makeTestConfig();
+test('[Integração] Auth Middleware + DB Guard: nunca usa Firebase UID como UUID e bloqueia operação se sincronização falhar', async () => {
+  const cfg = makeTestConfig({ adminFirebaseUid: 'owner-firebase-uid-1' });
+  const decodedMock = {
+    uid: 'owner-firebase-uid-1',
+    email: 'fteraoka@gmail.com',
+    email_verified: true,
+    name: 'Fábio Teraoka',
+    firebase: { sign_in_provider: 'google.com', identities: {} },
+  } as unknown as DecodedIdToken;
 
-  const nonGoogle = evaluateDecodedAdminToken(
-    {
-      uid: 'owner-uid-1',
-      email: 'fteraoka@gmail.com',
-      email_verified: true,
-      firebase: { sign_in_provider: 'password', identities: {} },
+  // Cenário A: syncUser falha ao consultar PostgreSQL
+  const authOnSyncFailure = createRequireAdminMiddleware({
+    getConfig: () => cfg,
+    isServerConfigured: () => true,
+    verifyToken: async () => decodedMock,
+    syncUser: async () => {
+      throw new UserSyncError('Falha ao sincronizar usuário no PostgreSQL.');
     },
-    cfg
-  );
-  assert.equal(nonGoogle.allowed, false);
-  assert.equal(nonGoogle.error, 'PROVIDER_NOT_ALLOWED');
+  });
 
-  const unverified = evaluateDecodedAdminToken(
-    {
-      uid: 'owner-uid-1',
-      email: 'fteraoka@gmail.com',
-      email_verified: false,
-      firebase: { sign_in_provider: 'google.com', identities: {} },
-    },
-    cfg
-  );
-  assert.equal(unverified.allowed, false);
-  assert.equal(unverified.error, 'EMAIL_NOT_VERIFIED');
+  const dbGuard = createRequireSyncedDatabaseUser(() => true);
 
-  const wrongUser = evaluateDecodedAdminToken(
-    {
-      uid: 'intruder-uid',
-      email: 'intruder@gmail.com',
-      email_verified: true,
-      firebase: { sign_in_provider: 'google.com', identities: {} },
-    },
-    cfg
-  );
-  assert.equal(wrongUser.allowed, false);
-  assert.equal(wrongUser.error, 'FORBIDDEN');
+  const reqA = { headers: { authorization: 'Bearer valid-token' } } as AuthenticatedRequest;
+  const resA = makeMockRes();
+  let authNextA = false;
+  await authOnSyncFailure(reqA as Request, resA as Response, () => {
+    authNextA = true;
+  });
+
+  assert.equal(authNextA, true);
+  assert.equal(reqA.authUser?.id, null);
+  assert.notEqual(reqA.authUser?.id, 'owner-firebase-uid-1');
+  assert.ok(reqA.userSyncError);
+
+  let dbNextA = false;
+  dbGuard(reqA, resA as Response, () => {
+    dbNextA = true;
+  });
+  assert.equal(dbNextA, false);
+  assert.equal(resA.statusCode, 503);
+  assert.equal((resA.body as { error: string }).error, 'USER_SYNC_FAILED');
+
+  // Cenário B: mesmo se syncUser retornasse indevidamente um Firebase UID em vez de UUID, é rejeitado
+  const authReturningUid = createRequireAdminMiddleware({
+    getConfig: () => cfg,
+    isServerConfigured: () => true,
+    verifyToken: async () => decodedMock,
+    syncUser: async () => 'owner-firebase-uid-1',
+  });
+
+  const reqB = { headers: { authorization: 'Bearer valid-token' } } as AuthenticatedRequest;
+  const resB = makeMockRes();
+  await authReturningUid(reqB as Request, resB as Response, () => {});
+  assert.equal(reqB.authUser?.id, null);
+
+  let dbNextB = false;
+  dbGuard(reqB, resB as Response, () => {
+    dbNextB = true;
+  });
+  assert.equal(dbNextB, false);
+  assert.equal(resB.statusCode, 503);
+  assert.equal((resB.body as { error: string }).error, 'USER_SYNC_FAILED');
 });
 
-test('Firebase Auth: rejeita token expirado/inválido (401) e header ausente (401)', async () => {
+test('[Integração] Auth Middleware: rejeita token expirado/inválido (401) e header ausente (401)', async () => {
   const cfg = makeTestConfig();
   const middleware = createRequireAdminMiddleware({
     getConfig: () => cfg,
@@ -172,7 +205,7 @@ test('Firebase Auth: rejeita token expirado/inválido (401) e header ausente (40
   assert.equal(badTokenRes.statusCode, 401);
 });
 
-test('Firebase Auth: DEV_AUTH_BYPASS não cria usuário fictício nem marca autenticação real', async () => {
+test('[Integração] Auth Middleware: DEV_AUTH_BYPASS não cria usuário fictício nem marca autenticação real', async () => {
   const cfg = makeTestConfig({ nodeEnv: 'development', isProduction: false, devAuthBypass: true });
   const middleware = createRequireAdminMiddleware({
     getConfig: () => cfg,
@@ -193,72 +226,10 @@ test('Firebase Auth: DEV_AUTH_BYPASS não cria usuário fictício nem marca aute
 });
 
 // ============================================================================
-// 2. Google Cloud Storage real probe (write -> read/SHA-256 -> delete)
+// 2. Fluxo de API de entrada para outras IAs (chaves, escopos, quarentena)
 // ============================================================================
 
-test('GCS Probe: confirma gravação, leitura SHA-256 e remoção temporária em _diagnostics/', async () => {
-  const bucketMem = new Map<string, Buffer>();
-  const result = await executeStorageProbe({
-    saveObject: async (key, content) => {
-      assert.ok(key.startsWith('_diagnostics/probe_'));
-      bucketMem.set(key, content);
-    },
-    readObject: async (key) => {
-      const data = bucketMem.get(key);
-      if (!data) throw new Error('Not found');
-      return data;
-    },
-    deleteObject: async (key) => {
-      bucketMem.delete(key);
-    },
-  });
-
-  assert.equal(result.ok, true);
-  assert.equal(result.writeOk, true);
-  assert.equal(result.readOk, true);
-  assert.equal(result.integrityOk, true);
-  assert.equal(result.cleanupOk, true);
-  assert.equal(bucketMem.size, 0);
-});
-
-test('GCS Probe: falha na gravação não confirma upload e registra erro', async () => {
-  const result = await executeStorageProbe({
-    saveObject: async () => {
-      throw new Error('Permission storage.objects.create denied');
-    },
-    readObject: async () => Buffer.alloc(0),
-    deleteObject: async () => {},
-  });
-
-  assert.equal(result.ok, false);
-  assert.equal(result.writeOk, false);
-  assert.equal(result.readOk, false);
-});
-
-test('GCS Probe: registra problema explícito quando falha a limpeza do objeto temporário', async () => {
-  const bucketMem = new Map<string, Buffer>();
-  const result = await executeStorageProbe({
-    saveObject: async (key, content) => {
-      bucketMem.set(key, content);
-    },
-    readObject: async (key) => bucketMem.get(key)!,
-    deleteObject: async () => {
-      throw new Error('Permission storage.objects.delete denied');
-    },
-  });
-
-  assert.equal(result.writeOk, true);
-  assert.equal(result.readOk, true);
-  assert.equal(result.integrityOk, true);
-  assert.equal(result.cleanupOk, false);
-  assert.match(result.cleanupError ?? '', /limpeza falhou/i);
-});
-
-// ============================================================================
-// 3. API de entrada para outras IAs (chaves revogáveis, escopos, idempotência, fila)
-// ============================================================================
-
-test('AI Ingestion API: rejeita chave revogada, escopo insuficiente e origem incompatível', async () => {
+test('[Integração] AI Ingestion API: rejeita chave revogada, escopo insuficiente e origem incompatível', async () => {
   const { rawKey, keyHash, prefix } = generatePlaintextApiKey();
 
   const revokedResult = await ingestExternalAiPayload(
@@ -349,7 +320,7 @@ test('AI Ingestion API: rejeita chave revogada, escopo insuficiente e origem inc
   if (!sourceMismatch.ok) assert.equal(sourceMismatch.error, 'SOURCE_APP_MISMATCH');
 });
 
-test('AI Ingestion API: enfileira em quarentena ai_generated, evita duplicidade e exige aprovação', async () => {
+test('[Integração] AI Ingestion API: enfileira em quarentena ai_generated, evita duplicidade e exige aprovação', async () => {
   const { rawKey, keyHash, prefix } = generatePlaintextApiKey();
   const queueStore: AiIngestionQueueItem[] = [];
   const auditActions: string[] = [];
@@ -438,7 +409,6 @@ test('AI Ingestion API: enfileira em quarentena ai_generated, evita duplicidade 
     assert.equal(first.item.origin_type, 'ai_generated');
   }
 
-  // Reenvio idêntico não duplica
   const second = await ingestExternalAiPayload(
     {
       authHeader: `Bearer ${rawKey}`,
@@ -457,12 +427,11 @@ test('AI Ingestion API: enfileira em quarentena ai_generated, evita duplicidade 
   if (second.ok) assert.equal(second.duplicate, true);
   assert.equal(queueStore.length, 1);
 
-  // Aprovação pelo proprietário promove mantendo origin_type='ai_generated' e sem confirmed_fact automático
   const approved = await reviewAiIngestionItem(
     {
       id: 'queue-uuid-1',
       decision: 'approve',
-      actorUserId: 'owner-1',
+      actorUserId: VALID_OWNER_DB_UUID,
       actorEmail: 'fteraoka@gmail.com',
     },
     deps
@@ -477,15 +446,11 @@ test('AI Ingestion API: enfileira em quarentena ai_generated, evita duplicidade 
 });
 
 // ============================================================================
-// 4. Backup (destino independente, integridade, falhas, restore drill e token)
+// 3. Fluxo de Backup (integridade, destino independente, alertas e restauração)
 // ============================================================================
 
-test('Backup: valida token, bloqueia destino igual ao bucket primário e gera alertas em falhas', async () => {
+test('[Integração] Backup: bloqueia destino igual ao bucket primário, exige manifest SHA-256 e alerta falhas', async () => {
   const cfg = makeTestConfig();
-
-  assert.equal(verifyBackupRunnerToken('Bearer secret-backup-runner-token-123456', cfg), true);
-  assert.equal(verifyBackupRunnerToken('Bearer wrong-token', cfg), false);
-
   const alerts: BackupAlert[] = [];
   const runs: BackupRun[] = [];
   const tests: BackupRestoreTest[] = [];
@@ -543,7 +508,6 @@ test('Backup: valida token, bloqueia destino igual ao bucket primário e gera al
     recordAuditLog: async () => {},
   };
 
-  // Falha 1: destino coincide com bucket primário
   const sameDest = await recordBackupExecution(
     {
       backup_scope: 'full',
@@ -558,7 +522,6 @@ test('Backup: valida token, bloqueia destino igual ao bucket primário e gera al
   assert.equal(sameDest.ok, false);
   assert.equal(sameDest.error, 'INDEPENDENT_DESTINATION_REQUIRED');
 
-  // Falha 2: concluído sem manifest_sha256 gera alerta integrity_mismatch
   const noHash = await recordBackupExecution(
     {
       backup_scope: 'postgresql',
@@ -574,11 +537,10 @@ test('Backup: valida token, bloqueia destino igual ao bucket primário e gera al
   assert.equal(noHash.error, 'INTEGRITY_HASH_REQUIRED');
   assert.equal(alerts.at(-1)?.alert_type, 'integrity_mismatch');
 
-  // Sucesso: destino independente + manifest SHA-256 + restore drill aprovado
   const validRun = await recordBackupExecution(
     {
       backup_scope: 'full',
-      trigger_type: 'external_runner',
+      trigger_type: 'scheduled',
       status: 'verified',
       destination_uri: 'gs://independent-archive-dr-bucket/full',
       manifest_sha256: 'b'.repeat(64),
@@ -597,17 +559,17 @@ test('Backup: valida token, bloqueia destino igual ao bucket primário e gera al
       status: 'failed',
       integrity_verified: false,
     },
-    { userId: 'owner-1', email: 'fteraoka@gmail.com' },
+    { userId: VALID_OWNER_DB_UUID, email: 'fteraoka@gmail.com' },
     deps
   );
   assert.equal(failedDrill.alertCreated?.alert_type, 'restore_test_failed');
 });
 
 // ============================================================================
-// 5. Integridade dos arquivos em 5 etapas & bloqueio sem preservação no GCS
+// 4. Pipeline de integridade dos arquivos em 5 etapas
 // ============================================================================
 
-test('Integridade de arquivos: impede concluir importação se arquivo original não for preservado no GCS e permite retry', async () => {
+test('[Integração] Pipeline de arquivos: impede concluir sem preservação no GCS e permite retry', async () => {
   const sourcesStore: SourceRecord[] = [];
   let documentsCreated = 0;
 
@@ -688,10 +650,9 @@ test('Integridade de arquivos: impede concluir importação se arquivo original 
     recordAuditLog: async () => {},
   };
 
-  // 1. Tentativa sem GCS configurado: NÃO pode concluir nem criar documento indexado
   const blocked = await processSourceImport(
     {
-      ownerUserId: 'owner-1',
+      ownerUserId: VALID_OWNER_DB_UUID,
       actorEmail: 'fteraoka@gmail.com',
       sourceKind: 'txt',
       title: 'Nota importante',
@@ -705,10 +666,9 @@ test('Integridade de arquivos: impede concluir importação se arquivo original 
   assert.equal(blocked.source.pipeline_stage, 'storage_failed');
   assert.equal(documentsCreated, 0);
 
-  // 2. Retry do mesmo arquivo agora com GCS ativo: conclui todas as 5 etapas
   const retried = await processSourceImport(
     {
-      ownerUserId: 'owner-1',
+      ownerUserId: VALID_OWNER_DB_UUID,
       actorEmail: 'fteraoka@gmail.com',
       sourceKind: 'txt',
       title: 'Nota importante',
@@ -728,10 +688,9 @@ test('Integridade de arquivos: impede concluir importação se arquivo original 
   assert.ok(retried.source.content_indexed_at);
   assert.equal(documentsCreated, 1);
 
-  // 3. Terceiro envio idêntico já preservado no GCS: detecta duplicidade idempotente
   const duplicate = await processSourceImport(
     {
-      ownerUserId: 'owner-1',
+      ownerUserId: VALID_OWNER_DB_UUID,
       actorEmail: 'fteraoka@gmail.com',
       sourceKind: 'txt',
       title: 'Nota importante',

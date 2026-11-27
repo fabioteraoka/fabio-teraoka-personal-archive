@@ -179,6 +179,8 @@ export interface BackupOverview {
     versioningEnabled: boolean;
     maxAgeHours: number;
     runnerTokenConfigured: boolean;
+    externalRunnerConfigured: boolean;
+    schedulerConfigured: boolean;
   };
   lastCompletedBackup: BackupRun | null;
   lastRestoreTest: BackupRestoreTest | null;
@@ -188,7 +190,7 @@ export interface BackupOverview {
 }
 
 export interface AuthenticatedUser {
-  id: string;
+  id: string | null;
   firebaseUid: string;
   email: string;
   displayName: string | null;

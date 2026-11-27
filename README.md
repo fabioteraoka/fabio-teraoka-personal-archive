@@ -21,7 +21,13 @@ O **Fábio Teraoka Personal Archive** foi projetado com arquitetura limpa, códi
 ```text
 ├── migrations/
 │   ├── 001_initial_schema.sql      # 16 entidades UUID, relacionamentos, índices e FTS português
-│   └── 002_seed_categories.sql     # Seed idempotente das 12 categorias iniciais
+│   ├── 002_seed_categories.sql     # Seed idempotente das 12 categorias iniciais
+│   └── 003_integrations_and_integrity.sql # Pipeline 5 etapas, chaves de IA, fila quarentena e backup
+├── docs/
+│   └── BACKUP_E_RESTAURACAO.md     # Procedimento real de backup e restauração isolada (PG + GCS)
+├── tests/
+│   ├── unit/                       # Testes unitários puros (sem rede/banco externos)
+│   └── integration/                # Testes de integração de fluxos e rotas (sem simular conexão real)
 ├── server.ts                       # Servidor Express (API + Vite em dev / dist em produção)
 ├── src/
 │   ├── server/
@@ -109,6 +115,10 @@ Consulte `.env.example`. Nenhuma credencial deve ser gravada no código do front
 3. No Cloud Run, vincule uma Service Account com permissão `roles/storage.objectAdmin` apenas nesse bucket. Localmente, defina `GOOGLE_APPLICATION_CREDENTIALS`.
 4. Enquanto `GCS_BUCKET_NAME` não for informado, o sistema valida extensão, tamanho e hash SHA-256 do arquivo, registrando apenas os metadados no PostgreSQL sem simular envio externo.
 
+### 5.4 Backup e Restauração (PostgreSQL + GCS)
+1. O endpoint `POST /api/integrations/backup/report` recebe apenas o reporte autenticado (`BACKUP_RUNNER_TOKEN`) e registra execuções/alertas no PostgreSQL; ele **não** executa backups automaticamente.
+2. O executor externo agendado (dump do PostgreSQL + sincronização do GCS para bucket independente) e os testes periódicos de restauração em ambiente isolado seguem o procedimento documentado em [`docs/BACKUP_E_RESTAURACAO.md`](docs/BACKUP_E_RESTAURACAO.md).
+
 ---
 
 ## 6. Como Executar Localmente
@@ -129,11 +139,14 @@ npm run dev
 ## 7. Verificação e Testes
 
 ```bash
+# Testes unitários e de integração (em memória, sem simular conexão real externa)
+npm test
+
 # Verificação de tipos TypeScript
 npm run lint
 
-# Build completo de produção (frontend dist/ + servidor dist/server.js)
-npm run build
+# Limpeza multiplataforma e build completo de produção (dist/ + dist/server.js)
+npm run clean && npm run build
 
 # Executar build de produção localmente
 npm run start
