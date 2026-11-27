@@ -1,0 +1,629 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Rede de segurança global: nega tudo por padrão
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedGoogleOwner() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'fteraoka@gmail.com';
+    }
+
+    function isAdmin() {
+      return isVerifiedGoogleOwner()
+        || (isSignedIn()
+          && request.auth.token.email_verified == true
+          && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalInt(data, key) {
+      return !(key in data) || data[key] == null || data[key] is int;
+    }
+
+    function isValidPrivacy(val) {
+      return val in ['private', 'restricted', 'public_approved'];
+    }
+
+    function isValidOrigin(val) {
+      return val in ['owner_confirmed', 'extracted_from_document', 'reported_in_conversation', 'ai_generated', 'pending_validation'];
+    }
+
+    function isValidValidationStatus(val) {
+      return val in ['pending', 'validated', 'needs_review', 'rejected'];
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'role', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() <= 254 && data.email == request.auth.token.email
+        && isOptionalString(data, 'displayName', 200)
+        && isOptionalString(data, 'photoUrl', 1000)
+        && data.role == 'owner'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['ownerUid', 'name', 'slug', 'sortOrder', 'isArchived', 'privacyLevel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'parentId', 'code', 'name', 'slug', 'description', 'sortOrder', 'isArchived', 'privacyLevel', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'parentId', 128)
+        && isOptionalString(data, 'code', 64)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 160
+        && isOptionalString(data, 'description', 2000)
+        && data.sortOrder is int
+        && data.isArchived is bool
+        && isValidPrivacy(data.privacyLevel)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll(['ownerUid', 'title', 'status', 'originType', 'validationStatus', 'privacyLevel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'categoryId', 'categoryName', 'organizationId', 'title', 'description', 'status', 'originType', 'validationStatus', 'privacyLevel', 'startedAt', 'targetDate', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'categoryId', 128)
+        && isOptionalString(data, 'categoryName', 160)
+        && isOptionalString(data, 'organizationId', 128)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && isOptionalString(data, 'description', 8000)
+        && data.status in ['planning', 'active', 'paused', 'completed', 'archived']
+        && isValidOrigin(data.originType)
+        && isValidValidationStatus(data.validationStatus)
+        && isValidPrivacy(data.privacyLevel)
+        && isOptionalString(data, 'startedAt', 40)
+        && isOptionalString(data, 'targetDate', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSource(data) {
+      return data.keys().hasAll(['ownerUid', 'sourceKind', 'title', 'storageProvider', 'importStatus', 'originType', 'validationStatus', 'privacyLevel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'categoryId', 'categoryName', 'projectId', 'projectTitle', 'sourceKind', 'title', 'description', 'originalFilename', 'mimeType', 'fileSizeBytes', 'sha256Hash', 'storageProvider', 'storageObjectKey', 'processedObjectKey', 'importStatus', 'pipelineStage', 'originType', 'validationStatus', 'privacyLevel', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'categoryId', 128)
+        && isOptionalString(data, 'categoryName', 160)
+        && isOptionalString(data, 'projectId', 128)
+        && isOptionalString(data, 'projectTitle', 300)
+        && data.sourceKind is string && data.sourceKind.size() >= 1 && data.sourceKind.size() <= 64
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && isOptionalString(data, 'description', 4000)
+        && isOptionalString(data, 'originalFilename', 300)
+        && isOptionalString(data, 'mimeType', 160)
+        && isOptionalInt(data, 'fileSizeBytes')
+        && isOptionalString(data, 'sha256Hash', 64)
+        && data.storageProvider is string && data.storageProvider.size() >= 1 && data.storageProvider.size() <= 64
+        && isOptionalString(data, 'storageObjectKey', 500)
+        && isOptionalString(data, 'processedObjectKey', 500)
+        && data.importStatus is string && data.importStatus.size() >= 1 && data.importStatus.size() <= 64
+        && isOptionalString(data, 'pipelineStage', 64)
+        && isValidOrigin(data.originType)
+        && isValidValidationStatus(data.validationStatus)
+        && isValidPrivacy(data.privacyLevel)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocument(data) {
+      return data.keys().hasAll(['ownerUid', 'title', 'documentType', 'originType', 'validationStatus', 'privacyLevel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'sourceId', 'categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'documentType', 'originalFilename', 'mimeType', 'fileSizeBytes', 'sha256Hash', 'originalContent', 'summary', 'originType', 'validationStatus', 'privacyLevel', 'documentDate', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'sourceId', 128)
+        && isOptionalString(data, 'categoryId', 128)
+        && isOptionalString(data, 'categoryName', 160)
+        && isOptionalString(data, 'projectId', 128)
+        && isOptionalString(data, 'projectTitle', 300)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && isOptionalString(data, 'description', 4000)
+        && data.documentType is string && data.documentType.size() >= 1 && data.documentType.size() <= 80
+        && isOptionalString(data, 'originalFilename', 300)
+        && isOptionalString(data, 'mimeType', 160)
+        && isOptionalInt(data, 'fileSizeBytes')
+        && isOptionalString(data, 'sha256Hash', 64)
+        && isOptionalString(data, 'originalContent', 400000)
+        && isOptionalString(data, 'summary', 16000)
+        && isValidOrigin(data.originType)
+        && isValidValidationStatus(data.validationStatus)
+        && isValidPrivacy(data.privacyLevel)
+        && isOptionalString(data, 'documentDate', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return data.keys().hasAll(['ownerUid', 'aiProvider', 'title', 'originType', 'validationStatus', 'privacyLevel', 'messageCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'sourceId', 'categoryId', 'categoryName', 'projectId', 'projectTitle', 'aiProvider', 'title', 'description', 'summary', 'originType', 'validationStatus', 'privacyLevel', 'conversationStartedAt', 'messageCount', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'sourceId', 128)
+        && isOptionalString(data, 'categoryId', 128)
+        && isOptionalString(data, 'categoryName', 160)
+        && isOptionalString(data, 'projectId', 128)
+        && isOptionalString(data, 'projectTitle', 300)
+        && data.aiProvider is string && data.aiProvider.size() >= 1 && data.aiProvider.size() <= 80
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && isOptionalString(data, 'description', 4000)
+        && isOptionalString(data, 'summary', 16000)
+        && isValidOrigin(data.originType)
+        && isValidValidationStatus(data.validationStatus)
+        && isValidPrivacy(data.privacyLevel)
+        && isOptionalString(data, 'conversationStartedAt', 40)
+        && data.messageCount is int && data.messageCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversationMessage(data, convId) {
+      return data.keys().hasAll(['ownerUid', 'conversationId', 'sequenceOrder', 'role', 'content', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'conversationId', 'sequenceOrder', 'role', 'authorName', 'content', 'messageTimestamp', 'originType', 'createdAt'])
+        && data.ownerUid == request.auth.uid
+        && data.conversationId == convId
+        && data.sequenceOrder is int && data.sequenceOrder >= 0
+        && data.role in ['user', 'assistant', 'system', 'tool']
+        && isOptionalString(data, 'authorName', 160)
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 200000
+        && isOptionalString(data, 'messageTimestamp', 40)
+        && (!('originType' in data) || data.originType == null || isValidOrigin(data.originType))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidKnowledgeNote(data) {
+      return data.keys().hasAll(['ownerUid', 'title', 'originType', 'validationStatus', 'privacyLevel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'categoryId', 'categoryName', 'projectId', 'projectTitle', 'sourceId', 'sourceTitle', 'sourceConversationId', 'sourceDocumentId', 'title', 'description', 'originalContent', 'summary', 'interpretation', 'confirmedFact', 'originType', 'validationStatus', 'privacyLevel', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'categoryId', 128)
+        && isOptionalString(data, 'categoryName', 160)
+        && isOptionalString(data, 'projectId', 128)
+        && isOptionalString(data, 'projectTitle', 300)
+        && isOptionalString(data, 'sourceId', 128)
+        && isOptionalString(data, 'sourceTitle', 300)
+        && isOptionalString(data, 'sourceConversationId', 128)
+        && isOptionalString(data, 'sourceDocumentId', 128)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && isOptionalString(data, 'description', 4000)
+        && isOptionalString(data, 'originalContent', 200000)
+        && isOptionalString(data, 'summary', 16000)
+        && isOptionalString(data, 'interpretation', 16000)
+        && isOptionalString(data, 'confirmedFact', 16000)
+        && isValidOrigin(data.originType)
+        && isValidValidationStatus(data.validationStatus)
+        && isValidPrivacy(data.privacyLevel)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDecision(data) {
+      return data.keys().hasAll(['ownerUid', 'title', 'decisionMade', 'decidedAt', 'originType', 'validationStatus', 'privacyLevel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'categoryId', 'categoryName', 'projectId', 'projectTitle', 'sourceId', 'title', 'description', 'context', 'decisionMade', 'rationale', 'decidedAt', 'originType', 'validationStatus', 'privacyLevel', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'categoryId', 128)
+        && isOptionalString(data, 'categoryName', 160)
+        && isOptionalString(data, 'projectId', 128)
+        && isOptionalString(data, 'projectTitle', 300)
+        && isOptionalString(data, 'sourceId', 128)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && isOptionalString(data, 'description', 4000)
+        && isOptionalString(data, 'context', 16000)
+        && data.decisionMade is string && data.decisionMade.size() >= 1 && data.decisionMade.size() <= 16000
+        && isOptionalString(data, 'rationale', 16000)
+        && data.decidedAt is string && data.decidedAt.size() >= 1 && data.decidedAt.size() <= 40
+        && isValidOrigin(data.originType)
+        && isValidValidationStatus(data.validationStatus)
+        && isValidPrivacy(data.privacyLevel)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShare(data) {
+      return data.keys().hasAll(['ownerUid', 'shareToken', 'targetType', 'targetId', 'publicTitle', 'publicSummary', 'permission', 'includeOriginalFile', 'isListedPublicly', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'shareToken', 'targetType', 'targetId', 'publicTitle', 'publicSummary', 'permission', 'includeOriginalFile', 'expiresAt', 'revokedAt', 'isListedPublicly', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && data.shareToken is string && data.shareToken.size() >= 8 && data.shareToken.size() <= 128 && isValidId(data.shareToken)
+        && data.targetType in ['knowledge_note', 'decision', 'project', 'document_summary']
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+        && data.publicTitle is string && data.publicTitle.size() >= 1 && data.publicTitle.size() <= 300
+        && data.publicSummary is string && data.publicSummary.size() >= 1 && data.publicSummary.size() <= 8000
+        && data.permission == 'read'
+        && data.includeOriginalFile is bool
+        && isOptionalString(data, 'expiresAt', 40)
+        && isOptionalString(data, 'revokedAt', 40)
+        && data.isListedPublicly is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicShare(data, tokenId) {
+      return data.keys().hasAll(['ownerUid', 'shareId', 'shareToken', 'targetType', 'publicTitle', 'publicSummary', 'isListedPublicly', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'shareId', 'shareToken', 'targetType', 'publicTitle', 'publicSummary', 'contentExcerpt', 'isListedPublicly', 'revokedAt', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && data.shareId is string && isValidId(data.shareId)
+        && data.shareToken == tokenId
+        && data.targetType in ['knowledge_note', 'decision', 'project', 'document_summary']
+        && data.publicTitle is string && data.publicTitle.size() >= 1 && data.publicTitle.size() <= 300
+        && data.publicSummary is string && data.publicSummary.size() >= 1 && data.publicSummary.size() <= 8000
+        && isOptionalString(data, 'contentExcerpt', 32000)
+        && data.isListedPublicly is bool
+        && isOptionalString(data, 'revokedAt', 40)
+        && isOptionalString(data, 'expiresAt', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['ownerUid', 'action', 'resourceType', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'actorEmail', 'action', 'resourceType', 'resourceId', 'summary', 'createdAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'actorEmail', 254)
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
+        && data.resourceType is string && data.resourceType.size() >= 1 && data.resourceType.size() <= 80
+        && isOptionalString(data, 'resourceId', 128)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAiKey(data) {
+      return data.keys().hasAll(['ownerUid', 'name', 'sourceApp', 'keyPrefix', 'keyHash', 'scopes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'name', 'sourceApp', 'keyPrefix', 'keyHash', 'scopes', 'revokedAt', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.sourceApp in ['chatgpt', 'gemini', 'grok', 'claude', 'custom']
+        && data.keyPrefix is string && data.keyPrefix.size() >= 4 && data.keyPrefix.size() <= 32
+        && data.keyHash is string && data.keyHash.size() == 64 && data.keyHash.matches('^[a-f0-9]{64}$')
+        && data.scopes is list && data.scopes.size() >= 1 && data.scopes.size() <= 3 && data.scopes[0] is string
+        && data.scopes.hasOnly(['ingest:conversation', 'ingest:knowledge', 'ingest:document'])
+        && isOptionalString(data, 'revokedAt', 40)
+        && isOptionalString(data, 'expiresAt', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAiQueueItem(data) {
+      return data.keys().hasAll(['ownerUid', 'sourceApp', 'externalId', 'targetKind', 'title', 'payloadSha256', 'reviewStatus', 'originType', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'integrationKeyId', 'sourceApp', 'externalId', 'idempotencyKey', 'targetKind', 'title', 'rawContentText', 'payloadSha256', 'reviewStatus', 'originType', 'promotedResourceType', 'promotedResourceId', 'reviewNotes', 'capturedAt', 'reviewedAt', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'integrationKeyId', 128)
+        && data.sourceApp in ['chatgpt', 'gemini', 'grok', 'claude', 'custom']
+        && data.externalId is string && data.externalId.size() >= 1 && data.externalId.size() <= 160
+        && isOptionalString(data, 'idempotencyKey', 160)
+        && data.targetKind in ['conversation', 'knowledge_note', 'document']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && isOptionalString(data, 'rawContentText', 200000)
+        && data.payloadSha256 is string && data.payloadSha256.size() == 64 && data.payloadSha256.matches('^[a-f0-9]{64}$')
+        && data.reviewStatus in ['pending_review', 'approved', 'rejected']
+        && data.originType == 'ai_generated'
+        && isOptionalString(data, 'promotedResourceType', 64)
+        && isOptionalString(data, 'promotedResourceId', 128)
+        && isOptionalString(data, 'reviewNotes', 2000)
+        && isOptionalString(data, 'capturedAt', 40)
+        && isOptionalString(data, 'reviewedAt', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBackupRun(data) {
+      return data.keys().hasAll(['ownerUid', 'backupScope', 'triggerType', 'status', 'destinationUri', 'retentionDays', 'versioningEnabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'backupScope', 'triggerType', 'status', 'destinationUri', 'retentionDays', 'versioningEnabled', 'manifestSha256', 'sizeBytes', 'recordsCount', 'errorMessage', 'startedAt', 'completedAt', 'verifiedAt', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && data.backupScope in ['postgresql', 'gcs_originals', 'full']
+        && data.triggerType in ['scheduled', 'manual', 'external_runner']
+        && data.status in ['running', 'completed', 'verified', 'failed']
+        && data.destinationUri is string && data.destinationUri.size() >= 1 && data.destinationUri.size() <= 500
+        && data.retentionDays is int && data.retentionDays >= 1
+        && data.versioningEnabled is bool
+        && isOptionalString(data, 'manifestSha256', 64)
+        && isOptionalInt(data, 'sizeBytes')
+        && isOptionalInt(data, 'recordsCount')
+        && isOptionalString(data, 'errorMessage', 1000)
+        && isOptionalString(data, 'startedAt', 40)
+        && isOptionalString(data, 'completedAt', 40)
+        && isOptionalString(data, 'verifiedAt', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBackupRestoreTest(data) {
+      return data.keys().hasAll(['ownerUid', 'isolatedEnvironment', 'status', 'integrityVerified', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'backupRunId', 'isolatedEnvironment', 'status', 'integrityVerified', 'durationMs', 'notes', 'createdAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'backupRunId', 128)
+        && data.isolatedEnvironment is string && data.isolatedEnvironment.size() >= 1 && data.isolatedEnvironment.size() <= 160
+        && data.status in ['passed', 'failed']
+        && data.integrityVerified is bool
+        && isOptionalInt(data, 'durationMs')
+        && isOptionalString(data, 'notes', 2000)
+        && data.createdAt is timestamp;
+    }
+
+    // Sonda de conectividade (sem dados sensíveis)
+    match /test/connection {
+      allow get: if true;
+      allow write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isAdmin() && request.auth.uid == userId;
+      allow list: if isVerifiedGoogleOwner() && resource.data.uid == request.auth.uid;
+      allow create: if isValidId(userId) && isAdmin()
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isAdmin()
+        && isValidUserProfile(incoming(), userId)
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'email', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(categoryId) && isAdmin()
+        && isValidCategory(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(categoryId) && isAdmin()
+        && isValidCategory(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['parentId', 'code', 'name', 'slug', 'description', 'sortOrder', 'isArchived', 'privacyLevel', 'updatedAt']);
+      allow delete: if isValidId(categoryId) && isAdmin() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /projects/{projectId} {
+      allow get: if isValidId(projectId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(projectId) && isAdmin()
+        && isValidProject(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(projectId) && isAdmin()
+        && isValidProject(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'organizationId', 'title', 'description', 'status', 'originType', 'validationStatus', 'privacyLevel', 'startedAt', 'targetDate', 'updatedAt']);
+      allow delete: if isValidId(projectId) && isAdmin() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /sources/{sourceId} {
+      allow get: if isValidId(sourceId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(sourceId) && isAdmin()
+        && isValidSource(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sourceId) && isAdmin()
+        && isValidSource(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'importStatus', 'pipelineStage', 'validationStatus', 'privacyLevel', 'updatedAt']);
+      allow delete: if isValidId(sourceId) && isAdmin() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /documents/{documentId} {
+      allow get: if isValidId(documentId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(documentId) && isAdmin()
+        && isValidDocument(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(documentId) && isAdmin()
+        && isValidDocument(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'documentType', 'summary', 'validationStatus', 'privacyLevel', 'documentDate', 'updatedAt']);
+      allow delete: if isValidId(documentId) && isAdmin() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(conversationId) && isAdmin()
+        && isValidConversation(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(conversationId) && isAdmin()
+        && isValidConversation(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'summary', 'validationStatus', 'privacyLevel', 'messageCount', 'updatedAt']);
+      allow delete: if isValidId(conversationId) && isAdmin() && existing().ownerUid == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId) && isValidId(messageId) && isAdmin()
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid
+          && existing().ownerUid == request.auth.uid;
+        allow list: if isValidId(conversationId) && isVerifiedGoogleOwner()
+          && resource.data.ownerUid == request.auth.uid;
+        allow create: if isValidId(conversationId) && isValidId(messageId) && isAdmin()
+          && isValidConversationMessage(incoming(), conversationId)
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/conversations/$(conversationId))
+          && getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(conversationId) && isValidId(messageId) && isAdmin()
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid
+          && existing().ownerUid == request.auth.uid;
+      }
+    }
+
+    match /knowledge_notes/{noteId} {
+      allow get: if isValidId(noteId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(noteId) && isAdmin()
+        && isValidKnowledgeNote(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(noteId) && isAdmin()
+        && isValidKnowledgeNote(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'originalContent', 'summary', 'interpretation', 'confirmedFact', 'validationStatus', 'privacyLevel', 'updatedAt']);
+      allow delete: if isValidId(noteId) && isAdmin() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /decisions/{decisionId} {
+      allow get: if isValidId(decisionId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(decisionId) && isAdmin()
+        && isValidDecision(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(decisionId) && isAdmin()
+        && isValidDecision(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'context', 'decisionMade', 'rationale', 'decidedAt', 'validationStatus', 'privacyLevel', 'updatedAt']);
+      allow delete: if isValidId(decisionId) && isAdmin() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /shares/{shareId} {
+      allow get: if isValidId(shareId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(shareId) && isAdmin()
+        && isValidShare(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(shareId) && isAdmin()
+        && isValidShare(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().shareToken == existing().shareToken
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['revokedAt', 'isListedPublicly', 'publicTitle', 'publicSummary', 'updatedAt']);
+      allow delete: if isValidId(shareId) && isAdmin() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /public_shares/{shareToken} {
+      allow get: if isValidId(shareToken) && (resource == null || existing().revokedAt == null);
+      allow list: if resource.data.isListedPublicly == true && resource.data.revokedAt == null;
+      allow create: if isValidId(shareToken) && isAdmin()
+        && isValidPublicShare(incoming(), shareToken)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/shares/$(incoming().shareId));
+      allow update: if isValidId(shareToken) && isAdmin()
+        && isValidPublicShare(incoming(), shareToken)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().shareId == existing().shareId
+        && incoming().shareToken == existing().shareToken
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['revokedAt', 'isListedPublicly', 'publicTitle', 'publicSummary', 'contentExcerpt', 'updatedAt']);
+      allow delete: if isValidId(shareToken) && isAdmin() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(logId) && isAdmin()
+        && isValidAuditLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /ai_keys/{keyId} {
+      allow get: if isValidId(keyId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(keyId) && isAdmin()
+        && isValidAiKey(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(keyId) && isAdmin()
+        && isValidAiKey(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().keyHash == existing().keyHash
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['revokedAt', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /ai_ingestion_queue/{itemId} {
+      allow get: if isValidId(itemId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(itemId) && isAdmin()
+        && isValidAiQueueItem(incoming())
+        && incoming().reviewStatus == 'pending_review'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(itemId) && isAdmin()
+        && isValidAiQueueItem(incoming())
+        && existing().ownerUid == request.auth.uid
+        && existing().reviewStatus == 'pending_review'
+        && incoming().reviewStatus in ['approved', 'rejected']
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().payloadSha256 == existing().payloadSha256
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['reviewStatus', 'promotedResourceType', 'promotedResourceId', 'reviewNotes', 'reviewedAt', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /backup_runs/{runId} {
+      allow get: if isValidId(runId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(runId) && isAdmin()
+        && isValidBackupRun(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /backup_restore_tests/{testId} {
+      allow get: if isValidId(testId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(testId) && isAdmin()
+        && isValidBackupRestoreTest(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

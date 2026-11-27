@@ -42,6 +42,8 @@ export interface SystemStatus {
   appName: string;
   environment: string;
   database: {
+    provider?: 'postgresql' | 'firestore' | 'none';
+    firestoreDatabaseId?: string | null;
     configured: boolean;
     connected: boolean;
     migrationsApplied: number;
@@ -77,7 +79,7 @@ export interface EnvVarRequirement {
 }
 
 export interface IntegrationDiagnostic {
-  id: 'postgresql' | 'firebase_auth' | 'gcs_storage' | 'ai_api' | 'backup';
+  id: 'postgresql' | 'firestore' | 'firebase_auth' | 'gcs_storage' | 'ai_api' | 'backup';
   name: string;
   status: DiagnosticStatus;
   testedAt: string | null;

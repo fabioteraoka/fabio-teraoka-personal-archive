@@ -1,0 +1,420 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Perfil privado do proprietário autenticado via Google.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 200 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "role": { "type": "string", "enum": ["owner"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "createdAt", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Categoria temática para classificação do arquivo pessoal.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "parentId": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "sortOrder": { "type": "integer" },
+        "isArchived": { "type": "boolean" },
+        "privacyLevel": { "type": "string", "enum": ["private", "restricted", "public_approved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "name", "slug", "sortOrder", "isArchived", "privacyLevel", "createdAt", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "Projeto pessoal ou profissional vinculado ao arquivo.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 160 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 8000 },
+        "status": { "type": "string", "enum": ["planning", "active", "paused", "completed", "archived"] },
+        "originType": { "type": "string", "enum": ["owner_confirmed", "extracted_from_document", "reported_in_conversation", "ai_generated", "pending_validation"] },
+        "validationStatus": { "type": "string", "enum": ["pending", "validated", "needs_review", "rejected"] },
+        "privacyLevel": { "type": "string", "enum": ["private", "restricted", "public_approved"] },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "targetDate": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "title", "status", "originType", "validationStatus", "privacyLevel", "createdAt", "updatedAt"]
+    },
+    "Source": {
+      "title": "Source",
+      "description": "Registro de origem e hash SHA-256 de arquivo ou importação.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 160 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectTitle": { "type": "string", "maxLength": 300 },
+        "sourceKind": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "originalFilename": { "type": "string", "maxLength": 300 },
+        "mimeType": { "type": "string", "maxLength": 160 },
+        "fileSizeBytes": { "type": "integer" },
+        "sha256Hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "storageProvider": { "type": "string", "maxLength": 64 },
+        "storageObjectKey": { "type": "string", "maxLength": 500 },
+        "processedObjectKey": { "type": "string", "maxLength": 500 },
+        "importStatus": { "type": "string", "maxLength": 64 },
+        "pipelineStage": { "type": "string", "maxLength": 64 },
+        "originType": { "type": "string", "maxLength": 64 },
+        "validationStatus": { "type": "string", "maxLength": 64 },
+        "privacyLevel": { "type": "string", "enum": ["private", "restricted", "public_approved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "sourceKind", "title", "storageProvider", "importStatus", "originType", "validationStatus", "privacyLevel", "createdAt", "updatedAt"]
+    },
+    "Document": {
+      "title": "Document",
+      "description": "Documento preservado com conteúdo extraído, resumo e metadados.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 160 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectTitle": { "type": "string", "maxLength": 300 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "documentType": { "type": "string", "maxLength": 80 },
+        "originalFilename": { "type": "string", "maxLength": 300 },
+        "mimeType": { "type": "string", "maxLength": 160 },
+        "fileSizeBytes": { "type": "integer" },
+        "sha256Hash": { "type": "string", "maxLength": 64 },
+        "originalContent": { "type": "string", "maxLength": 400000 },
+        "summary": { "type": "string", "maxLength": 16000 },
+        "originType": { "type": "string", "maxLength": 64 },
+        "validationStatus": { "type": "string", "maxLength": 64 },
+        "privacyLevel": { "type": "string", "enum": ["private", "restricted", "public_approved"] },
+        "documentDate": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "title", "documentType", "originType", "validationStatus", "privacyLevel", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Conversa preservada de inteligência artificial.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 160 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectTitle": { "type": "string", "maxLength": 300 },
+        "aiProvider": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "summary": { "type": "string", "maxLength": 16000 },
+        "originType": { "type": "string", "maxLength": 64 },
+        "validationStatus": { "type": "string", "maxLength": 64 },
+        "privacyLevel": { "type": "string", "enum": ["private", "restricted", "public_approved"] },
+        "conversationStartedAt": { "type": "string", "maxLength": 40 },
+        "messageCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "aiProvider", "title", "originType", "validationStatus", "privacyLevel", "messageCount", "createdAt", "updatedAt"]
+    },
+    "ConversationMessage": {
+      "title": "ConversationMessage",
+      "description": "Mensagem individual pertencente a uma conversa preservada.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sequenceOrder": { "type": "integer" },
+        "role": { "type": "string", "enum": ["user", "assistant", "system", "tool"] },
+        "authorName": { "type": "string", "maxLength": 160 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 200000 },
+        "messageTimestamp": { "type": "string", "maxLength": 40 },
+        "originType": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "conversationId", "sequenceOrder", "role", "content", "createdAt"]
+    },
+    "KnowledgeNote": {
+      "title": "KnowledgeNote",
+      "description": "Nota de conhecimento separando conteúdo original, resumo, interpretação e fato confirmado.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 160 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectTitle": { "type": "string", "maxLength": 300 },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "sourceTitle": { "type": "string", "maxLength": 300 },
+        "sourceConversationId": { "type": "string", "maxLength": 128 },
+        "sourceDocumentId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "originalContent": { "type": "string", "maxLength": 200000 },
+        "summary": { "type": "string", "maxLength": 16000 },
+        "interpretation": { "type": "string", "maxLength": 16000 },
+        "confirmedFact": { "type": "string", "maxLength": 16000 },
+        "originType": { "type": "string", "maxLength": 64 },
+        "validationStatus": { "type": "string", "maxLength": 64 },
+        "privacyLevel": { "type": "string", "enum": ["private", "restricted", "public_approved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "title", "originType", "validationStatus", "privacyLevel", "createdAt", "updatedAt"]
+    },
+    "Decision": {
+      "title": "Decision",
+      "description": "Registro de decisão pessoal ou de projeto com contexto e justificativa.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 160 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectTitle": { "type": "string", "maxLength": 300 },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "context": { "type": "string", "maxLength": 16000 },
+        "decisionMade": { "type": "string", "minLength": 1, "maxLength": 16000 },
+        "rationale": { "type": "string", "maxLength": 16000 },
+        "decidedAt": { "type": "string", "maxLength": 40 },
+        "originType": { "type": "string", "maxLength": 64 },
+        "validationStatus": { "type": "string", "maxLength": 64 },
+        "privacyLevel": { "type": "string", "enum": ["private", "restricted", "public_approved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "title", "decisionMade", "decidedAt", "originType", "validationStatus", "privacyLevel", "createdAt", "updatedAt"]
+    },
+    "Share": {
+      "title": "Share",
+      "description": "Controle privado de compartilhamento seletivo autorizado pelo proprietário.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "shareToken": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "targetType": { "type": "string", "enum": ["knowledge_note", "decision", "project", "document_summary"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "publicTitle": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "publicSummary": { "type": "string", "minLength": 1, "maxLength": 8000 },
+        "permission": { "type": "string", "enum": ["read"] },
+        "includeOriginalFile": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "revokedAt": { "type": "string", "maxLength": 40 },
+        "isListedPublicly": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "shareToken", "targetType", "targetId", "publicTitle", "publicSummary", "permission", "includeOriginalFile", "isListedPublicly", "createdAt", "updatedAt"]
+    },
+    "PublicShare": {
+      "title": "PublicShare",
+      "description": "Projeção pública higienizada sem PII para leitura autorizada.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "shareId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "shareToken": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "targetType": { "type": "string", "enum": ["knowledge_note", "decision", "project", "document_summary"] },
+        "publicTitle": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "publicSummary": { "type": "string", "minLength": 1, "maxLength": 8000 },
+        "contentExcerpt": { "type": "string", "maxLength": 32000 },
+        "isListedPublicly": { "type": "boolean" },
+        "revokedAt": { "type": "string", "maxLength": 40 },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "shareId", "shareToken", "targetType", "publicTitle", "publicSummary", "isListedPublicly", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Trilha imutável de auditoria das operações do arquivo.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "resourceType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "resourceId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "action", "resourceType", "summary", "createdAt"]
+    },
+    "AiIntegrationKey": {
+      "title": "AiIntegrationKey",
+      "description": "Credencial individual e revogável para integração de IAs externas.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "sourceApp": { "type": "string", "enum": ["chatgpt", "gemini", "grok", "claude", "custom"] },
+        "keyPrefix": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "keyHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "scopes": { "type": "array" },
+        "revokedAt": { "type": "string", "maxLength": 40 },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "name", "sourceApp", "keyPrefix", "keyHash", "scopes", "createdAt", "updatedAt"]
+    },
+    "AiIngestionQueueItem": {
+      "title": "AiIngestionQueueItem",
+      "description": "Item recebido de IA em quarentena aguardando aprovação manual.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "integrationKeyId": { "type": "string", "maxLength": 128 },
+        "sourceApp": { "type": "string", "enum": ["chatgpt", "gemini", "grok", "claude", "custom"] },
+        "externalId": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "idempotencyKey": { "type": "string", "maxLength": 160 },
+        "targetKind": { "type": "string", "enum": ["conversation", "knowledge_note", "document"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "rawContentText": { "type": "string", "maxLength": 200000 },
+        "payloadSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "reviewStatus": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "originType": { "type": "string", "enum": ["ai_generated"] },
+        "promotedResourceType": { "type": "string", "maxLength": 64 },
+        "promotedResourceId": { "type": "string", "maxLength": 128 },
+        "reviewNotes": { "type": "string", "maxLength": 2000 },
+        "capturedAt": { "type": "string", "maxLength": 40 },
+        "reviewedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "sourceApp", "externalId", "targetKind", "title", "payloadSha256", "reviewStatus", "originType", "createdAt", "updatedAt"]
+    },
+    "BackupRun": {
+      "title": "BackupRun",
+      "description": "Registro de backup/exportação verificável com manifesto SHA-256.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "backupScope": { "type": "string", "enum": ["postgresql", "gcs_originals", "full"] },
+        "triggerType": { "type": "string", "enum": ["scheduled", "manual", "external_runner"] },
+        "status": { "type": "string", "enum": ["running", "completed", "verified", "failed"] },
+        "destinationUri": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "retentionDays": { "type": "integer" },
+        "versioningEnabled": { "type": "boolean" },
+        "manifestSha256": { "type": "string", "maxLength": 64 },
+        "sizeBytes": { "type": "integer" },
+        "recordsCount": { "type": "integer" },
+        "errorMessage": { "type": "string", "maxLength": 1000 },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "completedAt": { "type": "string", "maxLength": 40 },
+        "verifiedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "backupScope", "triggerType", "status", "destinationUri", "retentionDays", "versioningEnabled", "createdAt", "updatedAt"]
+    },
+    "BackupRestoreTest": {
+      "title": "BackupRestoreTest",
+      "description": "Registro de verificação/restauração isolada de backup.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "backupRunId": { "type": "string", "maxLength": 128 },
+        "isolatedEnvironment": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "status": { "type": "string", "enum": ["passed", "failed"] },
+        "integrityVerified": { "type": "boolean" },
+        "durationMs": { "type": "integer" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "isolatedEnvironment", "status", "integrityVerified", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Perfis privados de usuário proprietário."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Categorias do arquivo pessoal."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "Projetos pessoais e profissionais."
+    },
+    "/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/Source" },
+      "description": "Fontes importadas e metadados SHA-256."
+    },
+    "/documents/{documentId}": {
+      "schema": { "$ref": "#/entities/Document" },
+      "description": "Documentos e textos extraídos."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Conversas preservadas com IAs."
+    },
+    "/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ConversationMessage" },
+      "description": "Mensagens individuais de cada conversa."
+    },
+    "/knowledge_notes/{noteId}": {
+      "schema": { "$ref": "#/entities/KnowledgeNote" },
+      "description": "Notas de conhecimento estruturadas."
+    },
+    "/decisions/{decisionId}": {
+      "schema": { "$ref": "#/entities/Decision" },
+      "description": "Decisões registradas."
+    },
+    "/shares/{shareId}": {
+      "schema": { "$ref": "#/entities/Share" },
+      "description": "Controle privado de compartilhamentos."
+    },
+    "/public_shares/{shareToken}": {
+      "schema": { "$ref": "#/entities/PublicShare" },
+      "description": "Projeção pública higienizada sem PII."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Trilha imutável de auditoria."
+    },
+    "/ai_keys/{keyId}": {
+      "schema": { "$ref": "#/entities/AiIntegrationKey" },
+      "description": "Credenciais de integração externa de IA."
+    },
+    "/ai_ingestion_queue/{itemId}": {
+      "schema": { "$ref": "#/entities/AiIngestionQueueItem" },
+      "description": "Fila de quarentena para ingestões de IA."
+    },
+    "/backup_runs/{runId}": {
+      "schema": { "$ref": "#/entities/BackupRun" },
+      "description": "Execuções e manifestos de backup."
+    },
+    "/backup_restore_tests/{testId}": {
+      "schema": { "$ref": "#/entities/BackupRestoreTest" },
+      "description": "Testes isolados de restauração."
+    }
+  }
+}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Archive, ArchiveRestore, ArrowDown, ArrowUp, Pencil, Plus } from 'lucide-react';
+import { useAuth } from '../components/AuthContext';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
@@ -7,6 +8,7 @@ import { apiRequest } from '../services/apiClient';
 import type { Category } from '../types/archive';
 
 export function CategoriesPage() {
+  const { systemStatus } = useAuth();
   const [categories, setCategories] = useState<Category[]>([]);
   const [showArchived, setShowArchived] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -194,7 +196,11 @@ export function CategoriesPage() {
       ) : visible.length === 0 ? (
         <EmptyState
           title="Nenhuma categoria encontrada"
-          description="Execute as migrations para carregar as 12 categorias iniciais ou crie uma nova categoria manualmente."
+          description={
+            systemStatus?.database.provider === 'firestore'
+              ? 'Entre com sua conta Google para carregar as 12 categorias iniciais ou crie uma nova categoria manualmente.'
+              : 'Execute as migrations para carregar as 12 categorias iniciais ou crie uma nova categoria manualmente.'
+          }
         />
       ) : (
         <div className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-[#0F1623]">

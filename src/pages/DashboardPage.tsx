@@ -158,15 +158,23 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
 
       {!systemStatus?.database.connected && !devAuthBypass ? (
         <EmptyState
-          title="Banco PostgreSQL ainda não conectado"
-          description="Configure a variável DATABASE_URL (Neon) e execute as migrations na seção Administração para começar a armazenar e consultar conversas, documentos, projetos e categorias."
+          title={
+            systemStatus?.database.configured
+              ? 'Falha de conexão com o PostgreSQL configurado'
+              : 'PostgreSQL ainda não provisionado neste ambiente'
+          }
+          description={
+            systemStatus?.database.configured
+              ? 'As credenciais do banco estão presentes, mas a conexão falhou. Verifique a conectividade e o estado do serviço na seção Administração.'
+              : 'Nenhuma instância Neon (DATABASE_URL) ou Cloud SQL (SQL_*) foi vinculada ao servidor ainda. Provisione ou vincule o banco e aplique as migrations em Administração.'
+          }
           action={
             <button
               type="button"
               onClick={() => onNavigate('admin')}
               className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700"
             >
-              Verificar configuração do sistema
+              Verificar diagnóstico em Administração
             </button>
           }
         />

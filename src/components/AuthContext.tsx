@@ -7,13 +7,20 @@ import {
   type ReactNode,
 } from 'react';
 import type { User } from 'firebase/auth';
-import { ApiError, apiRequest, setDevAuthBypassClientFlag } from '../services/apiClient';
+import {
+  ApiError,
+  apiRequest,
+  isFirestoreModeClientEnabled,
+  setDevAuthBypassClientFlag,
+  setFirestoreModeClientFlag,
+} from '../services/apiClient';
 import {
   isFirebaseClientConfigured,
   signInWithGoogle,
   signOutFirebase,
   subscribeAuthState,
 } from '../services/firebaseClient';
+import { ensureFirestoreUserProfile } from '../services/firestoreArchiveStore';
 import type { AuthenticatedUser, SystemStatus } from '../types/archive';
 
 interface AuthContextValue {
@@ -45,6 +52,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const status = await apiRequest<SystemStatus>('/api/system/status', { requireAuth: false });
       setSystemStatus(status);
       setDevAuthBypassClientFlag(Boolean(import.meta.env.DEV && status.auth.devAuthBypass));
+      setFirestoreModeClientFlag(status.database.provider === 'firestore');
     } catch {
       setDevAuthBypassClientFlag(false);
     } finally {
@@ -67,6 +75,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         requireAuth: true,
       });
       setAuthUser(res.user);
+      if (res.user && isFirestoreModeClientEnabled()) {
+        await ensureFirestoreUserProfile();
+      }
     } catch (err) {
       setAuthUser(null);
       if (err instanceof ApiError) {

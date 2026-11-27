@@ -27,6 +27,7 @@ function makeTestConfig(overrides: Partial<AppServerConfig> = {}): AppServerConf
     sqlPassword: null,
     sqlDbName: null,
     cloudSqlSocketConfigured: false,
+    firestoreDatabaseId: null,
     firebaseProjectId: 'test-project',
     firebaseClientVars: { apiKey: true, authDomain: true, projectId: true, appId: true },
     firebaseClientConfigured: true,

@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import firebaseAppletConfig from '../../../firebase-applet-config.json' with { type: 'json' };
 
 export interface AppServerConfig {
   port: number;
@@ -11,6 +12,7 @@ export interface AppServerConfig {
   sqlPassword: string | null;
   sqlDbName: string | null;
   cloudSqlSocketConfigured: boolean;
+  firestoreDatabaseId: string | null;
   firebaseProjectId: string | null;
   firebaseClientVars: {
     apiKey: boolean;
@@ -64,15 +66,24 @@ export function getServerConfig(): AppServerConfig {
   const nodeEnv = cleanEnv(process.env.NODE_ENV) ?? 'production';
   const isProduction = nodeEnv === 'production' || Boolean(process.env.K_SERVICE);
 
+  const appletProjectId = cleanEnv(firebaseAppletConfig?.projectId);
+  const hasAppletConfig = Boolean(
+    appletProjectId && appletProjectId !== 'remixed-project-id'
+  );
+  const firestoreDatabaseId = hasAppletConfig
+    ? cleanEnv(firebaseAppletConfig?.firestoreDatabaseId)
+    : null;
+
   const firebaseProjectId =
     cleanEnv(process.env.FIREBASE_PROJECT_ID) ??
-    cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID);
+    cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID) ??
+    (hasAppletConfig ? appletProjectId : null);
 
   const firebaseClientVars = {
-    apiKey: Boolean(cleanEnv(process.env.VITE_FIREBASE_API_KEY)),
-    authDomain: Boolean(cleanEnv(process.env.VITE_FIREBASE_AUTH_DOMAIN)),
-    projectId: Boolean(cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID)),
-    appId: Boolean(cleanEnv(process.env.VITE_FIREBASE_APP_ID)),
+    apiKey: Boolean(cleanEnv(process.env.VITE_FIREBASE_API_KEY) || (hasAppletConfig && cleanEnv(firebaseAppletConfig?.apiKey))),
+    authDomain: Boolean(cleanEnv(process.env.VITE_FIREBASE_AUTH_DOMAIN) || (hasAppletConfig && cleanEnv(firebaseAppletConfig?.authDomain))),
+    projectId: Boolean(cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID) || (hasAppletConfig && appletProjectId)),
+    appId: Boolean(cleanEnv(process.env.VITE_FIREBASE_APP_ID) || (hasAppletConfig && cleanEnv(firebaseAppletConfig?.appId))),
   };
 
   const firebaseClientConfigured =
@@ -103,11 +114,14 @@ export function getServerConfig(): AppServerConfig {
     sqlPassword,
     sqlDbName,
     cloudSqlSocketConfigured,
+    firestoreDatabaseId,
     firebaseProjectId,
     firebaseClientVars,
     firebaseClientConfigured,
     adminFirebaseUid: cleanEnv(process.env.ADMIN_FIREBASE_UID),
-    adminEmail: cleanEnv(process.env.ADMIN_EMAIL)?.toLowerCase() ?? null,
+    adminEmail:
+      cleanEnv(process.env.ADMIN_EMAIL)?.toLowerCase() ??
+      (hasAppletConfig ? 'fteraoka@gmail.com' : null),
     devAuthBypass: isDevAuthBypassAllowed(),
     storageDriver: cleanEnv(process.env.STORAGE_DRIVER) ?? 'gcs',
     gcsBucketName: cleanEnv(process.env.GCS_BUCKET_NAME),

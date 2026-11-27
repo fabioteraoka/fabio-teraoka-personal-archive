@@ -138,7 +138,7 @@ export function ConversationsPage() {
         { sequence_order: 1, role: 'user', content: '' },
         { sequence_order: 2, role: 'assistant', content: '' },
       ]);
-      setFeedback('Conversa registrada no PostgreSQL com preservação da ordem das mensagens.');
+      setFeedback('Conversa registrada com preservação da ordem das mensagens.');
       await loadData();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Erro ao salvar conversa.');

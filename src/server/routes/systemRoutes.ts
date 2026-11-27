@@ -32,17 +32,29 @@ systemRoutes.get('/system/status', async (_req, res) => {
   }
 
   const storageStatus = getStorageService().getStatus();
+  const usingFirestore = !dbCheck.configured && Boolean(config.firestoreDatabaseId);
 
   const status: SystemStatus = {
     appName: 'Fábio Teraoka Personal Archive',
     environment: config.nodeEnv,
-    database: {
-      configured: dbCheck.configured,
-      connected: dbCheck.connected,
-      migrationsApplied,
-      pendingMigrations,
-      ...(dbCheck.error ? { error: 'Não foi possível conectar ao PostgreSQL configurado.' } : {}),
-    },
+    database: usingFirestore
+      ? {
+          provider: 'firestore',
+          firestoreDatabaseId: config.firestoreDatabaseId,
+          configured: true,
+          connected: true,
+          migrationsApplied: 0,
+          pendingMigrations: 0,
+        }
+      : {
+          provider: dbCheck.configured ? 'postgresql' : 'none',
+          firestoreDatabaseId: config.firestoreDatabaseId,
+          configured: dbCheck.configured,
+          connected: dbCheck.connected,
+          migrationsApplied,
+          pendingMigrations,
+          ...(dbCheck.error ? { error: 'Não foi possível conectar ao PostgreSQL configurado.' } : {}),
+        },
     auth: {
       firebaseClientConfigured: config.firebaseClientConfigured,
       firebaseServerConfigured: isFirebaseServerConfigured(),

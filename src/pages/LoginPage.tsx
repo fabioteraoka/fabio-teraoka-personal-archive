@@ -103,24 +103,41 @@ export function LoginPage({ onOpenPublicArea }: LoginPageProps) {
           </div>
 
           <div className="mt-6 border-t border-slate-200 pt-5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span>
-                PostgreSQL:{' '}
-                <strong className="font-medium text-slate-700 dark:text-slate-300">
-                  {systemStatus?.database.connected
-                    ? 'Conectado'
-                    : systemStatus?.database.configured
-                    ? 'Erro de conexão'
-                    : 'Aguardando configuração'}
-                </strong>
-              </span>
-              <span>
-                Armazenamento:{' '}
-                <strong className="font-medium text-slate-700 dark:text-slate-300">
-                  {systemStatus?.storage.configured ? 'GCS conectado' : 'Aguardando GCS'}
-                </strong>
-              </span>
-            </div>
+            {systemStatus?.database.provider === 'firestore' ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Banco de dados:{' '}
+                  <strong className="font-medium text-emerald-700 dark:text-emerald-400">
+                    Cloud Firestore (ativo)
+                  </strong>
+                </span>
+                <span>
+                  Autenticação:{' '}
+                  <strong className="font-medium text-slate-700 dark:text-slate-300">
+                    Google (Firebase Auth)
+                  </strong>
+                </span>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  PostgreSQL:{' '}
+                  <strong className="font-medium text-slate-700 dark:text-slate-300">
+                    {systemStatus?.database.connected
+                      ? 'Conectado'
+                      : systemStatus?.database.configured
+                      ? 'Erro de conexão'
+                      : 'Aguardando configuração'}
+                  </strong>
+                </span>
+                <span>
+                  Armazenamento:{' '}
+                  <strong className="font-medium text-slate-700 dark:text-slate-300">
+                    {systemStatus?.storage.configured ? 'GCS conectado' : 'Aguardando GCS'}
+                  </strong>
+                </span>
+              </div>
+            )}
           </div>
         </div>
       </main>

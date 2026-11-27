@@ -111,15 +111,17 @@ async function diagnosePostgresql(options: RunDiagnosticsOptions): Promise<Integ
       name: 'PostgreSQL (Neon / Cloud SQL)',
       status: 'not_configured',
       testedAt: null,
-      summary: 'Nenhuma configuração PostgreSQL (DATABASE_URL ou conjunto SQL_HOST/SQL_USER/SQL_PASSWORD/SQL_DB_NAME) definida no servidor.',
-      blocker: 'Variáveis de conexão com PostgreSQL (Neon ou Cloud SQL) ausentes no ambiente do servidor.',
+      summary:
+        'Infraestrutura PostgreSQL ainda não provisionada ou não vinculada ao ambiente (DATABASE_URL e SQL_* ausentes).',
+      blocker:
+        'Não há falha de conexão: nenhuma instância Neon ou Cloud SQL foi vinculada às variáveis deste servidor.',
       nextAction:
-        'Definir DATABASE_URL (Neon com sslmode=require) ou configurar Cloud SQL Auth Proxy (SQL_HOST, SQL_USER, SQL_PASSWORD, SQL_DB_NAME).',
+        'Provisionar o banco (ou vincular projeto GCP com Cloud Billing para Cloud SQL) e definir DATABASE_URL ou SQL_HOST/SQL_USER/SQL_PASSWORD/SQL_DB_NAME.',
       requiredVars,
       metrics: [
-        { label: 'Configuração', value: 'Não configurado' },
+        { label: 'Infraestrutura', value: 'Não provisionada' },
         { label: 'Modo de conexão', value: modeLabel },
-        { label: 'Conexão', value: 'Desconectado' },
+        { label: 'Conexão', value: 'Aguardando provisionamento' },
         { label: 'Migrations aplicadas', value: '—' },
         { label: 'Migrations pendentes', value: '—' },
       ],
@@ -515,16 +517,18 @@ async function diagnoseGoogleCloudStorage(
       name: 'Google Cloud Storage',
       status: 'not_configured',
       testedAt: null,
-      summary: 'Bucket GCS não configurado; preservação de arquivos originais indisponível.',
-      blocker: 'A variável obrigatória GCS_BUCKET_NAME não está definida no ambiente do servidor.',
+      summary:
+        'Infraestrutura de armazenamento GCS ainda não provisionada ou não vinculada (GCS_BUCKET_NAME ausente).',
+      blocker:
+        'Não há erro de permissão ou rede: nenhum bucket privado foi provisionado e vinculado à variável GCS_BUCKET_NAME.',
       nextAction:
-        'Criar um bucket privado no Google Cloud Storage, definir GCS_BUCKET_NAME e configurar credenciais GCP (ADC ou GOOGLE_APPLICATION_CREDENTIALS).',
+        'Provisionar o bucket privado no Google Cloud Storage (mediante projeto GCP com billing) e definir GCS_BUCKET_NAME.',
       requiredVars,
       metrics: [
         { label: 'Driver', value: config.storageDriver.toUpperCase() },
-        { label: 'Bucket', value: 'Não configurado' },
-        { label: 'Gravação / Leitura / Limpeza', value: 'Não testadas' },
-        { label: 'Upload de arquivos', value: 'Indisponível' },
+        { label: 'Infraestrutura / Bucket', value: 'Não provisionado' },
+        { label: 'Gravação / Leitura / Limpeza', value: 'Aguardando provisionamento' },
+        { label: 'Upload de arquivos', value: 'Aguardando bucket privado' },
         { label: 'Limite por arquivo', value: `${config.maxUploadSizeMb} MB` },
       ],
       canLiveTest: false,

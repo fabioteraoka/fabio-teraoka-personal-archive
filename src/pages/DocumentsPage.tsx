@@ -24,10 +24,10 @@ import {
 const PIPELINE_STAGE_LABELS: Record<FilePipelineStage, string> = {
   received: '1/5 Recebido',
   validated: '2/5 Validado (SHA-256)',
-  db_registered: '3/5 Registrado no PostgreSQL',
-  gcs_stored: '4/5 Preservado no GCS',
+  db_registered: '3/5 Registrado no banco',
+  gcs_stored: '4/5 Preservado no armazenamento',
   extracted_indexed: '5/5 Extraído e indexado',
-  storage_failed: 'Bloqueado · Falha ao preservar no GCS',
+  storage_failed: 'Bloqueado · Falha ao preservar arquivo',
 };
 
 interface ImporterDescriptor {
@@ -428,7 +428,9 @@ export function DocumentsPage() {
         onClose={() => setImportOpen(false)}
         title="Registrar e validar importação"
         description={
-          systemStatus?.storage.configured
+          systemStatus?.database.provider === 'firestore'
+            ? 'Cloud Firestore ativo: arquivos enviados têm integridade SHA-256 validada, duplicidade verificada e conteúdo textual preservado com segurança no seu arquivo privado.'
+            : systemStatus?.storage.configured
             ? `Bucket GCS configurado. Limite de upload: ${systemStatus.storage.maxUploadSizeMb} MB. A importação só será concluída após preservação no GCS.`
             : 'Google Cloud Storage não configurado: você pode cadastrar metadados sem arquivo, mas envios com arquivo físico serão bloqueados até o GCS estar ativo.'
         }

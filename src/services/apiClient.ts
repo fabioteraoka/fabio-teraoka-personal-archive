@@ -1,9 +1,33 @@
-import { getCurrentIdToken } from './firebaseClient';
+import { getCurrentIdToken, isFirestoreClientConfigured } from './firebaseClient';
+import { handleFirestoreApiRequest } from './firestoreArchiveStore';
 
 let devAuthBypassEnabled = false;
+let firestoreModeEnabled = isFirestoreClientConfigured;
 
 export function setDevAuthBypassClientFlag(active: boolean): void {
   devAuthBypassEnabled = Boolean(import.meta.env.DEV && active);
+}
+
+export function setFirestoreModeClientFlag(active: boolean): void {
+  firestoreModeEnabled = Boolean(active && isFirestoreClientConfigured);
+}
+
+export function isFirestoreModeClientEnabled(): boolean {
+  return firestoreModeEnabled;
+}
+
+function shouldUseFirestoreStore(path: string): boolean {
+  if (!firestoreModeEnabled) return false;
+  if (!path.startsWith('/api/')) return false;
+  if (
+    path.startsWith('/api/system/') ||
+    path.startsWith('/api/health') ||
+    path === '/api/me' ||
+    path.startsWith('/api/integrations/')
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export class ApiError extends Error {
@@ -36,6 +60,17 @@ export async function apiRequest<T>(
   path: string,
   options: RequestInit & { requireAuth?: boolean } = {}
 ): Promise<T> {
+  if (shouldUseFirestoreStore(path)) {
+    try {
+      return await handleFirestoreApiRequest<T>(path, options);
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      const message = err instanceof Error ? err.message : 'Erro ao acessar o Cloud Firestore.';
+      const status = message.includes('Entrar com Google') ? 401 : 400;
+      throw new ApiError(message, status, 'FIRESTORE_ERROR');
+    }
+  }
+
   const { requireAuth = true, headers: customHeaders, ...rest } = options;
   const headers = new Headers(customHeaders);
 
