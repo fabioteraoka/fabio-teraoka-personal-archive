@@ -38,6 +38,22 @@ import {
   listSources,
   updateDocument,
 } from '../repositories/sourceDocumentRepository.ts';
+import {
+  createIntegrationCredential,
+  CreateAiKeyInputSchema,
+  listAiIngestionQueueRecords,
+  listAiIntegrationKeys,
+  reviewAiIngestionItem,
+  revokeIntegrationCredential,
+} from '../services/aiIngestionService.ts';
+import {
+  BackupRestoreTestInputSchema,
+  BackupRunInputSchema,
+  getBackupOverview,
+  recordBackupExecution,
+  recordBackupRestoreDrill,
+  resolveBackupAlertRecord,
+} from '../services/backupService.ts';
 import { runIntegrationDiagnostics } from '../services/diagnosticsService.ts';
 import { IMPORTER_REGISTRY, processSourceImport } from '../services/importService.ts';
 import {
@@ -97,6 +113,8 @@ const EMPTY_LIST_PATHS_IN_BYPASS = new Set([
   '/search',
   '/shares',
   '/admin/audit-logs',
+  '/admin/ai-keys',
+  '/admin/ai-ingestion',
 ]);
 
 // Proteção estrita: no modo DEV_AUTH_BYPASS não expor registros reais do banco nem permitir gravações
@@ -140,6 +158,26 @@ function devBypassDataGuard(req: AuthenticatedRequest, res: Response, next: Next
     }
     if (req.path === '/admin/diagnostics') {
       next();
+      return;
+    }
+    if (req.path === '/admin/backups') {
+      const cfg = getServerConfig();
+      res.json({
+        policy: {
+          enabled: cfg.backupEnabled,
+          destinationConfigured: cfg.backupDestinationConfigured,
+          retentionDays: cfg.backupRetentionDays,
+          versioningEnabled: cfg.backupVersioningEnabled,
+          maxAgeHours: cfg.backupMaxAgeHours,
+          runnerTokenConfigured: cfg.backupRunnerTokenConfigured,
+        },
+        lastCompletedBackup: null,
+        lastRestoreTest: null,
+        runs: [],
+        restoreTests: [],
+        alerts: [],
+        devBypassProtected: true,
+      });
       return;
     }
     if (EMPTY_LIST_PATHS_IN_BYPASS.has(req.path)) {
@@ -397,6 +435,19 @@ privateRoutes.post('/imports/upload', requireDatabase, (req: AuthenticatedReques
         projectId: parsed.data.project_id,
         file: req.file,
       });
+
+      if (!result.completed) {
+        res.status(422).json({
+          error: 'ORIGINAL_FILE_NOT_PRESERVED',
+          message:
+            result.storageMessage ??
+            'Importação bloqueada: o arquivo original não pôde ser preservado no Google Cloud Storage.',
+          completed: false,
+          duplicate: false,
+          source: result.source,
+        });
+        return;
+      }
 
       res.status(result.duplicate ? 200 : 201).json(result);
     } catch (err) {
@@ -776,6 +827,7 @@ privateRoutes.get('/admin/diagnostics', async (req: AuthenticatedRequest, res) =
     const report = await runIntegrationDiagnostics({
       liveTest: false,
       isDevBypass: Boolean(req.isDevBypass),
+      verifiedByIdToken: Boolean(req.verifiedByIdToken),
     });
     res.json(report);
   } catch (err) {
@@ -796,6 +848,7 @@ privateRoutes.post('/admin/diagnostics/test', async (req: AuthenticatedRequest, 
       liveTest: true,
       target: parsed.data.target,
       isDevBypass: Boolean(req.isDevBypass),
+      verifiedByIdToken: Boolean(req.verifiedByIdToken),
     });
 
     if (!req.isDevBypass && isDatabaseConfigured()) {
@@ -818,6 +871,215 @@ privateRoutes.post('/admin/diagnostics/test', async (req: AuthenticatedRequest, 
   } catch (err) {
     console.error('[Diagnostics] Erro no teste:', err instanceof Error ? err.message : err);
     res.status(500).json({ error: 'DIAGNOSTICS_ERROR', message: 'Falha ao executar teste das integrações.' });
+  }
+});
+
+// Gestão de credenciais e fila de ingestão de outras IAs
+privateRoutes.get('/admin/ai-keys', requireDatabase, async (_req, res) => {
+  try {
+    const items = await listAiIntegrationKeys();
+    res.json({ items });
+  } catch (err) {
+    console.error('[AI Keys] Erro:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao listar credenciais de integração.' });
+  }
+});
+
+privateRoutes.post('/admin/ai-keys', requireDatabase, async (req: AuthenticatedRequest, res) => {
+  const parsed = CreateAiKeyInputSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
+    return;
+  }
+
+  try {
+    const result = await createIntegrationCredential({
+      actorUserId: isDbId(req.authUser?.id),
+      actorEmail: req.authUser?.email ?? null,
+      name: parsed.data.name,
+      source_app: parsed.data.source_app,
+      scopes: parsed.data.scopes,
+      expires_in_days: parsed.data.expires_in_days ?? null,
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    console.error('[AI Keys] Erro ao criar:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao gerar credencial de integração.' });
+  }
+});
+
+privateRoutes.post('/admin/ai-keys/:id/revoke', requireDatabase, async (req: AuthenticatedRequest, res) => {
+  if (!UUID_REGEX.test(req.params.id)) {
+    res.status(400).json({ error: 'INVALID_ID', message: 'Identificador inválido.' });
+    return;
+  }
+
+  try {
+    const item = await revokeIntegrationCredential({
+      id: req.params.id,
+      actorUserId: isDbId(req.authUser?.id),
+      actorEmail: req.authUser?.email ?? null,
+    });
+    if (!item) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'Credencial não encontrada.' });
+      return;
+    }
+    res.json({ item });
+  } catch (err) {
+    console.error('[AI Keys] Erro ao revogar:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao revogar credencial.' });
+  }
+});
+
+privateRoutes.get('/admin/ai-ingestion', requireDatabase, async (req, res) => {
+  const status =
+    req.query.status === 'pending_review' ||
+    req.query.status === 'approved' ||
+    req.query.status === 'rejected'
+      ? req.query.status
+      : undefined;
+
+  try {
+    const items = await listAiIngestionQueueRecords(status);
+    res.json({ items });
+  } catch (err) {
+    console.error('[AI Queue] Erro:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao consultar fila de ingestão.' });
+  }
+});
+
+privateRoutes.post('/admin/ai-ingestion/:id/approve', requireDatabase, async (req: AuthenticatedRequest, res) => {
+  if (!UUID_REGEX.test(req.params.id)) {
+    res.status(400).json({ error: 'INVALID_ID', message: 'Identificador inválido.' });
+    return;
+  }
+
+  try {
+    const result = await reviewAiIngestionItem({
+      id: req.params.id,
+      decision: 'approve',
+      actorUserId: isDbId(req.authUser?.id),
+      actorEmail: req.authUser?.email ?? null,
+      reviewNotes: typeof req.body?.review_notes === 'string' ? req.body.review_notes : null,
+      categoryId: UUID_REGEX.test(req.body?.category_id) ? req.body.category_id : null,
+      projectId: UUID_REGEX.test(req.body?.project_id) ? req.body.project_id : null,
+    });
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error, message: result.message });
+      return;
+    }
+    res.json({ item: result.item });
+  } catch (err) {
+    console.error('[AI Queue] Erro ao aprovar:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao aprovar item da fila.' });
+  }
+});
+
+privateRoutes.post('/admin/ai-ingestion/:id/reject', requireDatabase, async (req: AuthenticatedRequest, res) => {
+  if (!UUID_REGEX.test(req.params.id)) {
+    res.status(400).json({ error: 'INVALID_ID', message: 'Identificador inválido.' });
+    return;
+  }
+
+  try {
+    const result = await reviewAiIngestionItem({
+      id: req.params.id,
+      decision: 'reject',
+      actorUserId: isDbId(req.authUser?.id),
+      actorEmail: req.authUser?.email ?? null,
+      reviewNotes: typeof req.body?.review_notes === 'string' ? req.body.review_notes : null,
+    });
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error, message: result.message });
+      return;
+    }
+    res.json({ item: result.item });
+  } catch (err) {
+    console.error('[AI Queue] Erro ao rejeitar:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao rejeitar item da fila.' });
+  }
+});
+
+// Estratégia real de Backup, restaurações e alertas
+privateRoutes.get('/admin/backups', requireDatabase, async (_req, res) => {
+  try {
+    const overview = await getBackupOverview();
+    res.json(overview);
+  } catch (err) {
+    console.error('[Backups] Erro:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao carregar histórico de backups.' });
+  }
+});
+
+privateRoutes.post('/admin/backups/runs', requireDatabase, async (req: AuthenticatedRequest, res) => {
+  const parsed = BackupRunInputSchema.safeParse({
+    ...req.body,
+    trigger_type: req.body?.trigger_type ?? 'manual',
+  });
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
+    return;
+  }
+
+  try {
+    const result = await recordBackupExecution(parsed.data, {
+      userId: isDbId(req.authUser?.id),
+      email: req.authUser?.email ?? null,
+    });
+    if (!result.ok) {
+      res.status(422).json(result);
+      return;
+    }
+    res.status(201).json(result);
+  } catch (err) {
+    console.error('[Backups] Erro ao registrar execução:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao registrar execução de backup.' });
+  }
+});
+
+privateRoutes.post('/admin/backups/restore-tests', requireDatabase, async (req: AuthenticatedRequest, res) => {
+  const parsed = BackupRestoreTestInputSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? 'Dados inválidos.' });
+    return;
+  }
+
+  try {
+    const result = await recordBackupRestoreDrill(parsed.data, {
+      userId: isDbId(req.authUser?.id),
+      email: req.authUser?.email ?? null,
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    console.error('[Backups] Erro ao registrar teste de restauração:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao registrar teste de restauração.' });
+  }
+});
+
+privateRoutes.post('/admin/backups/alerts/:id/resolve', requireDatabase, async (req: AuthenticatedRequest, res) => {
+  if (!UUID_REGEX.test(req.params.id)) {
+    res.status(400).json({ error: 'INVALID_ID', message: 'Identificador inválido.' });
+    return;
+  }
+
+  try {
+    const alert = await resolveBackupAlertRecord(req.params.id);
+    if (!alert) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'Alerta não encontrado.' });
+      return;
+    }
+    await recordAuditLog({
+      actorUserId: isDbId(req.authUser?.id),
+      actorEmail: req.authUser?.email,
+      action: 'backup.alert_resolved',
+      resourceType: 'backup_alert',
+      resourceId: alert.id,
+      summary: `Alerta de backup "${alert.alert_type}" marcado como resolvido.`,
+    });
+    res.json({ alert });
+  } catch (err) {
+    console.error('[Backups] Erro ao resolver alerta:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao resolver alerta de backup.' });
   }
 });
 

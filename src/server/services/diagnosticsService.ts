@@ -3,6 +3,17 @@ import { getAuth } from 'firebase-admin/auth';
 import { getServerConfig } from '../config/env.ts';
 import { getMigrationStatus } from '../database/migrator.ts';
 import { isDatabaseConfigured, query } from '../database/pool.ts';
+import {
+  countActiveAiKeys,
+  countPendingAiQueue,
+} from '../repositories/aiIngestionRepository.ts';
+import {
+  getLastBackupRestoreTest,
+  getLastCompletedBackupRun,
+  listBackupAlerts,
+  listBackupRuns,
+} from '../repositories/backupRepository.ts';
+import { isIndependentBackupDestination } from './backupService.ts';
 import { getStorageService } from '../storage/StorageService.ts';
 import type {
   DiagnosticsReport,
@@ -15,6 +26,7 @@ export interface RunDiagnosticsOptions {
   liveTest: boolean;
   target?: DiagnosticTargetId;
   isDevBypass?: boolean;
+  verifiedByIdToken?: boolean;
 }
 
 function shouldRunLiveTest(options: RunDiagnosticsOptions, id: DiagnosticTargetId): boolean {
@@ -159,12 +171,59 @@ async function diagnosePostgresql(options: RunDiagnosticsOptions): Promise<Integ
   }
 }
 
+async function testFirebaseJwksAndSdk(
+  projectId: string
+): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+
+  try {
+    const app = getApps().length ? getApp() : initializeApp({ projectId });
+    getAuth(app);
+
+    const response = await fetch(
+      'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com',
+      { signal: controller.signal }
+    );
+    const latencyMs = Date.now() - startedAt;
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        latencyMs,
+        error: `Endpoint JWKS do Firebase retornou HTTP ${response.status}.`,
+      };
+    }
+
+    const payload = (await response.json()) as { keys?: unknown[] };
+    if (!Array.isArray(payload.keys) || payload.keys.length === 0) {
+      return {
+        ok: false,
+        latencyMs,
+        error: 'Resposta JWKS do Firebase não contém chaves públicas válidas.',
+      };
+    }
+
+    return { ok: true, latencyMs };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: sanitizeNetworkError(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function diagnoseFirebaseAuth(options: RunDiagnosticsOptions): Promise<IntegrationDiagnostic> {
   const config = getServerConfig();
   const clientConfigured = config.firebaseClientConfigured;
   const serverConfigured = Boolean(config.firebaseProjectId);
   const adminConfigured = Boolean(config.adminFirebaseUid || config.adminEmail);
   const anyClientVar = Object.values(config.firebaseClientVars).some(Boolean);
+  const allScopesConfigured = clientConfigured && serverConfigured && adminConfigured;
 
   const requiredVars = [
     {
@@ -219,17 +278,23 @@ async function diagnoseFirebaseAuth(options: RunDiagnosticsOptions): Promise<Int
         : 'Restrito por E-mail'
     : 'Não configurado';
 
-  const clientLabel = clientConfigured
-    ? 'Configurado'
-    : anyClientVar
-      ? 'Incompleto'
-      : 'Não configurado';
+  const configLayerLabel = allScopesConfigured
+    ? 'Completa (Cliente + Servidor + Admin)'
+    : anyClientVar || serverConfigured || adminConfigured
+      ? 'Parcial (incompleta)'
+      : 'Não configurada';
+
+  const authValidationLabel = options.verifiedByIdToken
+    ? 'Validada (ID Token Google verificado)'
+    : options.isDevBypass
+      ? 'Não validada (DEV_AUTH_BYPASS ativo)'
+      : 'Não validada (nenhum ID Token testado)';
 
   const baseMetrics = [
-    { label: 'Cliente (Web SDK)', value: clientLabel },
+    { label: 'Camada 1 · Configuração', value: configLayerLabel },
+    { label: 'Cliente (Web SDK)', value: clientConfigured ? 'Configurado' : anyClientVar ? 'Incompleto' : 'Não configurado' },
     { label: 'Servidor (Admin SDK)', value: serverConfigured ? 'Configurado' : 'Não configurado' },
     { label: 'Administrador autorizado', value: adminLabel },
-    { label: 'Modo bypass dev', value: config.devAuthBypass ? 'Ativo (dev)' : 'Desativado' },
   ];
 
   if (!anyClientVar && !serverConfigured && !adminConfigured) {
@@ -242,9 +307,13 @@ async function diagnoseFirebaseAuth(options: RunDiagnosticsOptions): Promise<Int
       blocker:
         'Ausência das credenciais Web SDK (VITE_FIREBASE_*), FIREBASE_PROJECT_ID no servidor e identificador do administrador (ADMIN_EMAIL ou ADMIN_FIREBASE_UID).',
       nextAction:
-        'Configurar projeto no Firebase Console com login Google e definir todas as variáveis de cliente, servidor e administrador.',
+        'Configurar projeto no Firebase Console com provedor Google e definir todas as variáveis de cliente, servidor e administrador.',
       requiredVars,
-      metrics: baseMetrics,
+      metrics: [
+        ...baseMetrics,
+        { label: 'Camada 2 · Conectividade JWKS', value: 'Não testada' },
+        { label: 'Camada 3 · Autenticação real', value: authValidationLabel },
+      ],
       canLiveTest: false,
     };
   }
@@ -255,28 +324,33 @@ async function diagnoseFirebaseAuth(options: RunDiagnosticsOptions): Promise<Int
   if (!adminConfigured) missingScopes.push('Administrador autorizado (ADMIN_EMAIL ou ADMIN_FIREBASE_UID)');
 
   if (missingScopes.length > 0) {
-    let serverCheckMetric: { label: string; value: string } | null = null;
+    let jwksLabel = 'Não testada';
     let testedAt: string | null = null;
+    let jwksFailedError: string | undefined;
 
     if (shouldRunLiveTest(options, 'firebase_auth') && serverConfigured) {
       testedAt = new Date().toISOString();
       const jwkResult = await testFirebaseJwksAndSdk(config.firebaseProjectId!);
-      serverCheckMetric = {
-        label: 'Chaves públicas Firebase',
-        value: jwkResult.ok ? `Acessível (${jwkResult.latencyMs} ms)` : 'Erro de acesso',
-      };
+      jwksLabel = jwkResult.ok ? `Acessível (${jwkResult.latencyMs} ms)` : 'Erro de acesso';
+      if (!jwkResult.ok) jwksFailedError = jwkResult.error;
     }
 
     return {
       id: 'firebase_auth',
       name: 'Firebase Authentication',
-      status: 'configured',
+      status: jwksFailedError ? 'error' : 'configured',
       testedAt,
-      summary: `Configuração parcial: pendente ${missingScopes.join(', ')}.`,
-      blocker: `Faltam variáveis obrigatórias para fluxo completo em: ${missingScopes.join('; ')}.`,
-      nextAction: `Definir as variáveis ausentes para ${missingScopes[0]} e executar o teste de conexão.`,
+      summary: `Configuração parcial: faltam definições em ${missingScopes.join(', ')}.`,
+      blocker: jwksFailedError
+        ? `Configuração parcial (${missingScopes.join('; ')}) e falha ao acessar JWKS: ${jwksFailedError}`
+        : `Fluxo de autenticação incompleto. Pendências em: ${missingScopes.join('; ')}.`,
+      nextAction: `Definir as variáveis ausentes para ${missingScopes[0]} antes de validar o login Google real.`,
       requiredVars,
-      metrics: serverCheckMetric ? [...baseMetrics, serverCheckMetric] : baseMetrics,
+      metrics: [
+        ...baseMetrics,
+        { label: 'Camada 2 · Conectividade JWKS', value: jwksLabel },
+        { label: 'Camada 3 · Autenticação real', value: authValidationLabel },
+      ],
       canLiveTest: serverConfigured,
     };
   }
@@ -287,11 +361,17 @@ async function diagnoseFirebaseAuth(options: RunDiagnosticsOptions): Promise<Int
       name: 'Firebase Authentication',
       status: 'not_tested',
       testedAt: null,
-      summary: 'Cliente, servidor e administrador configurados; validação externa ainda não executada.',
-      blocker: 'A inicialização do Firebase Admin SDK e o acesso às chaves públicas JWKS ainda não foram testados.',
-      nextAction: 'Executar o teste de conexão para confirmar o suporte à verificação de tokens ID no servidor.',
+      summary: 'Configuração completa (cliente, servidor e admin); conectividade JWKS e fluxo de token ainda não testados.',
+      blocker:
+        'A conectividade com o endpoint JWKS e a validação real de ID Token ainda não foram testadas nesta consulta.',
+      nextAction:
+        'Executar o teste de conectividade e realizar login real com Google (fora do bypass de desenvolvimento).',
       requiredVars,
-      metrics: baseMetrics,
+      metrics: [
+        ...baseMetrics,
+        { label: 'Camada 2 · Conectividade JWKS', value: 'Não testada' },
+        { label: 'Camada 3 · Autenticação real', value: authValidationLabel },
+      ],
       canLiveTest: true,
     };
   }
@@ -305,14 +385,39 @@ async function diagnoseFirebaseAuth(options: RunDiagnosticsOptions): Promise<Int
       name: 'Firebase Authentication',
       status: 'error',
       testedAt,
-      summary: 'Variáveis definidas, mas a verificação real de infraestrutura do Firebase falhou.',
-      blocker: check.error ?? 'Falha ao validar infraestrutura de tokens do Firebase.',
+      summary: 'Configuração completa, porém falhou a conectividade com o serviço de chaves do Firebase.',
+      blocker: check.error ?? 'Falha ao validar conectividade JWKS do Firebase.',
       nextAction:
         'Confirmar o FIREBASE_PROJECT_ID e garantir conectividade HTTPS de saída para www.googleapis.com.',
       requiredVars,
       metrics: [
         ...baseMetrics,
-        { label: 'Chaves públicas Firebase', value: 'Indisponível' },
+        { label: 'Camada 2 · Conectividade JWKS', value: 'Indisponível' },
+        { label: 'Camada 3 · Autenticação real', value: authValidationLabel },
+      ],
+      canLiveTest: true,
+    };
+  }
+
+  // Não declarar "Conectado" apenas porque Admin SDK inicializou e JWKS respondeu:
+  // exige autenticação real validada por ID Token Google nesta sessão.
+  if (!options.verifiedByIdToken) {
+    return {
+      id: 'firebase_auth',
+      name: 'Firebase Authentication',
+      status: 'configured',
+      testedAt,
+      summary: `Configuração e conectividade JWKS OK (${check.latencyMs} ms), aguardando validação real por ID Token Google.`,
+      blocker: options.isDevBypass
+        ? 'Sessão atual está em modo DEV_AUTH_BYPASS; o bypass não valida ID Token nem substitui autenticação real.'
+        : 'Nenhum Firebase ID Token assinado pelo Google foi verificado nesta sessão.',
+      nextAction:
+        'Realizar login Google real (sem DEV_AUTH_BYPASS) para comprovar a verificação ponta a ponta do ID Token no backend.',
+      requiredVars,
+      metrics: [
+        ...baseMetrics,
+        { label: 'Camada 2 · Conectividade JWKS', value: `Acessível (${check.latencyMs} ms)` },
+        { label: 'Camada 3 · Autenticação real', value: authValidationLabel },
       ],
       canLiveTest: true,
     };
@@ -323,62 +428,17 @@ async function diagnoseFirebaseAuth(options: RunDiagnosticsOptions): Promise<Int
     name: 'Firebase Authentication',
     status: 'connected',
     testedAt,
-    summary: `Firebase Admin SDK inicializado e endpoint de chaves públicas acessível (${check.latencyMs} ms).`,
+    summary: `Configuração completa, JWKS acessível (${check.latencyMs} ms) e ID Token Google verificado com sucesso no backend.`,
     blocker: null,
     nextAction: null,
     requiredVars,
     metrics: [
       ...baseMetrics,
-      { label: 'Chaves públicas Firebase', value: `Acessível (${check.latencyMs} ms)` },
+      { label: 'Camada 2 · Conectividade JWKS', value: `Acessível (${check.latencyMs} ms)` },
+      { label: 'Camada 3 · Autenticação real', value: authValidationLabel },
     ],
     canLiveTest: true,
   };
-}
-
-async function testFirebaseJwksAndSdk(
-  projectId: string
-): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
-  const startedAt = Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
-
-  try {
-    const app = getApps().length ? getApp() : initializeApp({ projectId });
-    getAuth(app);
-
-    const response = await fetch(
-      'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com',
-      { signal: controller.signal }
-    );
-    const latencyMs = Date.now() - startedAt;
-
-    if (!response.ok) {
-      return {
-        ok: false,
-        latencyMs,
-        error: `Endpoint JWKS do Firebase retornou HTTP ${response.status}.`,
-      };
-    }
-
-    const payload = (await response.json()) as { keys?: unknown[] };
-    if (!Array.isArray(payload.keys) || payload.keys.length === 0) {
-      return {
-        ok: false,
-        latencyMs,
-        error: 'Resposta JWKS do Firebase não contém chaves públicas válidas.',
-      };
-    }
-
-    return { ok: true, latencyMs };
-  } catch (err) {
-    return {
-      ok: false,
-      latencyMs: Date.now() - startedAt,
-      error: sanitizeNetworkError(err),
-    };
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 async function diagnoseGoogleCloudStorage(
@@ -418,7 +478,7 @@ async function diagnoseGoogleCloudStorage(
       name: 'Google Cloud Storage',
       status: 'not_configured',
       testedAt: null,
-      summary: 'Bucket GCS não configurado; upload de arquivos originais e processados indisponível.',
+      summary: 'Bucket GCS não configurado; preservação de arquivos originais indisponível.',
       blocker: 'A variável obrigatória GCS_BUCKET_NAME não está definida no ambiente do servidor.',
       nextAction:
         'Criar um bucket privado no Google Cloud Storage, definir GCS_BUCKET_NAME e configurar credenciais GCP (ADC ou GOOGLE_APPLICATION_CREDENTIALS).',
@@ -426,6 +486,7 @@ async function diagnoseGoogleCloudStorage(
       metrics: [
         { label: 'Driver', value: config.storageDriver.toUpperCase() },
         { label: 'Bucket', value: 'Não configurado' },
+        { label: 'Gravação / Leitura / Limpeza', value: 'Não testadas' },
         { label: 'Upload de arquivos', value: 'Indisponível' },
         { label: 'Limite por arquivo', value: `${config.maxUploadSizeMb} MB` },
       ],
@@ -439,14 +500,17 @@ async function diagnoseGoogleCloudStorage(
       name: 'Google Cloud Storage',
       status: 'not_tested',
       testedAt: null,
-      summary: 'Bucket definido no servidor; conexão real e permissão de acesso ainda não verificadas.',
-      blocker: 'A existência do bucket e a validade das credenciais GCP ainda não foram testadas.',
-      nextAction: 'Executar o teste de conexão para confirmar disponibilidade real de upload no bucket.',
+      summary: 'Bucket definido no servidor; capacidade real de gravação, leitura e remoção ainda não testada.',
+      blocker:
+        'A permissão real de escrita e leitura no bucket ainda não foi comprovada com arquivo temporário em _diagnostics/.',
+      nextAction:
+        'Executar o teste real de gravação/leitura/remoção para confirmar a disponibilidade de upload.',
       requiredVars,
       metrics: [
         { label: 'Driver', value: config.storageDriver.toUpperCase() },
         { label: 'Bucket', value: 'Configurado' },
-        { label: 'Upload de arquivos', value: 'Aguardando teste' },
+        { label: 'Gravação / Leitura / Limpeza', value: 'Não testadas' },
+        { label: 'Upload de arquivos', value: 'Não confirmado (aguardando teste)' },
         { label: 'Limite por arquivo', value: `${config.maxUploadSizeMb} MB` },
       ],
       canLiveTest: true,
@@ -462,17 +526,47 @@ async function diagnoseGoogleCloudStorage(
       name: 'Google Cloud Storage',
       status: 'error',
       testedAt,
-      summary: 'Bucket configurado, porém falhou o teste real de conexão com o Google Cloud Storage.',
-      blocker: result.error ?? 'Falha ao validar acesso ao bucket configurado.',
+      summary: 'Falha no teste real de gravação/leitura/integridade no Google Cloud Storage.',
+      blocker: [result.error, result.cleanupError].filter(Boolean).join(' · '),
       nextAction:
-        'Confirmar o nome do bucket em GCS_BUCKET_NAME, a existência do bucket no GCP e as permissões da conta de serviço (ADC ou GOOGLE_APPLICATION_CREDENTIALS).',
+        'Verificar permissões IAM (Storage Object Admin / Creator + Viewer) no bucket e credenciais GCP no servidor.',
       requiredVars,
       metrics: [
         { label: 'Driver', value: config.storageDriver.toUpperCase() },
         { label: 'Bucket', value: 'Configurado' },
-        { label: 'Conexão GCS', value: 'Erro de acesso' },
+        { label: 'Gravação em _diagnostics/', value: result.writeOk ? 'OK' : 'Falhou' },
+        { label: 'Leitura e SHA-256', value: result.readOk && result.integrityOk ? 'OK' : 'Falhou' },
+        {
+          label: 'Limpeza temporária',
+          value: result.writeOk ? (result.cleanupOk ? 'Removido' : 'Falhou') : 'N/A',
+        },
         { label: 'Upload de arquivos', value: 'Indisponível' },
-        { label: 'Limite por arquivo', value: `${config.maxUploadSizeMb} MB` },
+      ],
+      canLiveTest: true,
+    };
+  }
+
+  if (!result.cleanupOk) {
+    return {
+      id: 'gcs_storage',
+      name: 'Google Cloud Storage',
+      status: 'error',
+      testedAt,
+      summary:
+        'Gravação e leitura confirmadas no GCS, porém houve falha ao remover o arquivo temporário de diagnóstico.',
+      blocker:
+        result.cleanupError ??
+        'Não foi possível excluir o objeto temporário na pasta _diagnostics/.',
+      nextAction:
+        'Conceder permissão de exclusão (storage.objects.delete) à conta de serviço e remover manualmente o arquivo temporário em _diagnostics/.',
+      requiredVars,
+      metrics: [
+        { label: 'Driver', value: config.storageDriver.toUpperCase() },
+        { label: 'Gravação em _diagnostics/', value: 'Confirmada' },
+        { label: 'Leitura e SHA-256', value: 'Confirmada' },
+        { label: 'Limpeza temporária', value: 'Falhou (objeto residual)' },
+        { label: 'Upload de arquivos', value: 'Gravação OK · Limpeza com erro' },
+        { label: 'Latência total', value: `${result.latencyMs ?? 0} ms` },
       ],
       canLiveTest: true,
     };
@@ -483,72 +577,161 @@ async function diagnoseGoogleCloudStorage(
     name: 'Google Cloud Storage',
     status: 'connected',
     testedAt,
-    summary: `Bucket acessível (${result.latencyMs ?? 0} ms); upload de arquivos originais e artefatos disponível.`,
+    summary: `Gravação, leitura com SHA-256 e remoção temporária em _diagnostics/ confirmadas (${result.latencyMs ?? 0} ms).`,
     blocker: null,
     nextAction: null,
     requiredVars,
     metrics: [
       { label: 'Driver', value: config.storageDriver.toUpperCase() },
-      { label: 'Bucket', value: 'Configurado' },
-      { label: 'Conexão GCS', value: `Conectado (${result.latencyMs ?? 0} ms)` },
-      { label: 'Upload de arquivos', value: 'Disponível' },
-      { label: 'Limite por arquivo', value: `${config.maxUploadSizeMb} MB` },
+      { label: 'Gravação em _diagnostics/', value: 'Confirmada' },
+      { label: 'Leitura e SHA-256', value: 'Confirmada' },
+      { label: 'Limpeza temporária', value: 'Removido com sucesso' },
+      { label: 'Upload de arquivos', value: 'Disponível (gravação verificada)' },
+      { label: 'Latência total', value: `${result.latencyMs ?? 0} ms` },
     ],
     canLiveTest: true,
   };
 }
 
-function diagnoseAiApi(): IntegrationDiagnostic {
+async function diagnoseAiIngestionApi(
+  options: RunDiagnosticsOptions
+): Promise<IntegrationDiagnostic> {
   const config = getServerConfig();
+  const dbReady = isDatabaseConfigured();
   const requiredVars = [
+    {
+      name: 'DATABASE_URL',
+      scope: 'server' as const,
+      present: dbReady,
+      required: true,
+    },
     {
       name: 'GEMINI_API_KEY',
       scope: 'server' as const,
       present: config.geminiApiKeyConfigured,
-      required: true,
+      required: false,
     },
   ];
 
-  if (!config.geminiApiKeyConfigured) {
+  const geminiCallsNote = config.geminiApiKeyConfigured
+    ? 'Chave presente (proxy /api/ai/* não implementado)'
+    : 'Não configurada (Fase 2)';
+
+  if (!dbReady) {
     return {
       id: 'ai_api',
-      name: 'API de integração com IAs',
+      name: 'API de Entrada para Outras IAs',
       status: 'not_configured',
       testedAt: null,
-      summary: 'Endpoint de integração com IAs não implementado no MVP 1.0 e chave de API ausente.',
+      summary:
+        'Endpoint de ingestão /api/integrations/ai/ingest implementado, aguardando PostgreSQL para chaves revogáveis e fila de revisão.',
       blocker:
-        'Não há rota server-side (/api/ai/*) implementada nesta versão e a variável GEMINI_API_KEY não está definida.',
+        'DATABASE_URL não está configurada; não é possível emitir credenciais individuais nem persistir a fila de revisão.',
       nextAction:
-        'Definir GEMINI_API_KEY nos segredos do servidor e implementar os endpoints /api/ai/* na Fase 2 caso deseje análise automática por IA.',
+        'Conectar o PostgreSQL/Neon e aplicar a migration 003 para emitir chaves individuais por origem (ChatGPT, Gemini, Grok, Claude).',
       requiredVars,
       metrics: [
-        { label: 'Implementação', value: 'Não implementada (MVP 1.0)' },
-        { label: 'Disponibilidade do endpoint', value: 'Indisponível (/api/ai/*)' },
-        { label: 'Chave no servidor', value: 'Ausente' },
+        { label: 'Endpoint de ingestão', value: 'POST /api/integrations/ai/ingest (implementado)' },
+        { label: 'Credenciais individuais', value: 'Requer PostgreSQL' },
+        { label: 'Fila de quarentena', value: 'Requer PostgreSQL' },
+        { label: 'Chamadas ao Gemini (saída)', value: geminiCallsNote },
       ],
       canLiveTest: false,
     };
   }
 
-  return {
-    id: 'ai_api',
-    name: 'API de integração com IAs',
-    status: 'configured',
-    testedAt: null,
-    summary:
-      'GEMINI_API_KEY presente no servidor, porém o endpoint /api/ai/* ainda não foi implementado.',
-    blocker:
-      'O módulo de proxy server-side para chamadas de IA não faz parte do escopo ativo do MVP 1.0; a presença da chave não ativa chamadas de IA.',
-    nextAction:
-      'Implementar rotas autenticadas /api/ai/* com @google/genai no backend antes de habilitar funcionalidades assistidas por IA.',
-    requiredVars,
-    metrics: [
-      { label: 'Implementação', value: 'Não implementada (MVP 1.0)' },
-      { label: 'Disponibilidade do endpoint', value: 'Indisponível (/api/ai/*)' },
-      { label: 'Chave no servidor', value: 'Definida (sem endpoint)' },
-    ],
-    canLiveTest: false,
-  };
+  if (options.isDevBypass) {
+    return {
+      id: 'ai_api',
+      name: 'API de Entrada para Outras IAs',
+      status: 'configured',
+      testedAt: null,
+      summary:
+        'Endpoint de ingestão ativo com validação, escopos, idempotência e quarentena (consulta de chaves ocultada no modo bypass).',
+      blocker:
+        'A listagem de credenciais ativas e itens pendentes na fila exige sessão autenticada via Firebase (DEV_AUTH_BYPASS ativo).',
+      nextAction:
+        'Autenticar-se como proprietário para gerenciar chaves individuais e revisar itens enviados por outras IAs.',
+      requiredVars,
+      metrics: [
+        { label: 'Endpoint de ingestão', value: 'POST /api/integrations/ai/ingest' },
+        { label: 'Chaves ativas', value: 'Ocultado em modo bypass' },
+        { label: 'Fila pendente de aprovação', value: 'Ocultado em modo bypass' },
+        { label: 'Chamadas ao Gemini (saída)', value: geminiCallsNote },
+      ],
+      canLiveTest: false,
+    };
+  }
+
+  try {
+    const [activeKeys, pendingQueue] = await Promise.all([
+      countActiveAiKeys(),
+      countPendingAiQueue(),
+    ]);
+
+    if (activeKeys === 0) {
+      return {
+        id: 'ai_api',
+        name: 'API de Entrada para Outras IAs',
+        status: 'configured',
+        testedAt: new Date().toISOString(),
+        summary:
+          'Endpoint /api/integrations/ai/ingest operacional, porém nenhuma chave individual ativa foi emitida ainda.',
+        blocker:
+          'Nenhuma credencial individual (ftia_*) foi criada para sistemas externos autenticarem no endpoint de ingestão.',
+        nextAction:
+          'Gerar uma chave individual com escopo e origem na aba "API de ingestão de IAs".',
+        requiredVars,
+        metrics: [
+          { label: 'Endpoint de ingestão', value: 'Disponível (POST /api/integrations/ai/ingest)' },
+          { label: 'Chaves ativas', value: '0' },
+          { label: 'Fila pendente de aprovação', value: String(pendingQueue) },
+          { label: 'Chamadas ao Gemini (saída)', value: geminiCallsNote },
+        ],
+        canLiveTest: true,
+      };
+    }
+
+    return {
+      id: 'ai_api',
+      name: 'API de Entrada para Outras IAs',
+      status: 'connected',
+      testedAt: new Date().toISOString(),
+      summary: `Endpoint de ingestão ativo com ${activeKeys} chave(s) revogável(is) e ${pendingQueue} item(ns) aguardando aprovação do proprietário.`,
+      blocker: null,
+      nextAction:
+        pendingQueue > 0
+          ? `Revisar e aprovar/rejeitar ${pendingQueue} item(ns) na fila de ingestão.`
+          : null,
+      requiredVars,
+      metrics: [
+        { label: 'Endpoint de ingestão', value: 'Disponível (POST /api/integrations/ai/ingest)' },
+        { label: 'Chaves ativas', value: String(activeKeys) },
+        { label: 'Fila pendente de aprovação', value: String(pendingQueue) },
+        { label: 'Chamadas ao Gemini (saída)', value: geminiCallsNote },
+      ],
+      canLiveTest: true,
+    };
+  } catch (err) {
+    return {
+      id: 'ai_api',
+      name: 'API de Entrada para Outras IAs',
+      status: 'error',
+      testedAt: new Date().toISOString(),
+      summary: 'Não foi possível consultar as tabelas de credenciais e fila de ingestão no PostgreSQL.',
+      blocker: sanitizeDatabaseError(err),
+      nextAction:
+        'Verificar conexão com o PostgreSQL e executar a migration 003 (ai_integration_keys e ai_ingestion_queue).',
+      requiredVars,
+      metrics: [
+        { label: 'Endpoint de ingestão', value: 'POST /api/integrations/ai/ingest' },
+        { label: 'Chaves ativas', value: 'Erro de consulta' },
+        { label: 'Fila pendente de aprovação', value: 'Erro de consulta' },
+        { label: 'Chamadas ao Gemini (saída)', value: geminiCallsNote },
+      ],
+      canLiveTest: true,
+    };
+  }
 }
 
 async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<IntegrationDiagnostic> {
@@ -566,52 +749,30 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       present: config.backupDestinationConfigured,
       required: true,
     },
-  ];
-
-  let lastBackupAt: string | null = null;
-  let backupAuditState: 'found' | 'none' | 'db_unavailable' | 'bypass_protected' = 'none';
-
-  if (options.isDevBypass) {
-    backupAuditState = 'bypass_protected';
-  } else if (!isDatabaseConfigured()) {
-    backupAuditState = 'db_unavailable';
-  } else {
-    try {
-      const res = await query<{ created_at: string }>(
-        `SELECT created_at
-         FROM audit_logs
-         WHERE action = 'system.backup_confirmed'
-         ORDER BY created_at DESC
-         LIMIT 1`
-      );
-      if (res.rows[0]?.created_at) {
-        lastBackupAt = res.rows[0].created_at;
-        backupAuditState = 'found';
-      } else {
-        backupAuditState = 'none';
-      }
-    } catch {
-      backupAuditState = 'db_unavailable';
-    }
-  }
-
-  const lastBackupValue =
-    backupAuditState === 'found' && lastBackupAt
-      ? formatDateTimePtBr(lastBackupAt)
-      : backupAuditState === 'bypass_protected'
-        ? 'Ocultado em modo bypass'
-        : backupAuditState === 'db_unavailable'
-          ? 'Indisponível (sem PostgreSQL)'
-          : 'Nenhum backup confirmado';
-
-  const baseMetrics = [
-    { label: 'Configuração de rotina', value: config.backupEnabled ? 'Habilitada' : 'Desabilitada' },
     {
-      label: 'Destino de backup',
-      value: config.backupDestinationConfigured ? 'Definido' : 'Não definido',
+      name: 'BACKUP_RETENTION_DAYS',
+      scope: 'server' as const,
+      present: Boolean(process.env.BACKUP_RETENTION_DAYS?.trim()),
+      required: false,
     },
-    { label: 'Último backup confirmado', value: lastBackupValue },
+    {
+      name: 'BACKUP_VERSIONING_ENABLED',
+      scope: 'server' as const,
+      present: config.backupVersioningEnabled,
+      required: false,
+    },
+    {
+      name: 'BACKUP_RUNNER_TOKEN',
+      scope: 'server' as const,
+      present: config.backupRunnerTokenConfigured,
+      required: false,
+    },
   ];
+
+  const destinationRaw = process.env.BACKUP_DESTINATION?.trim() ?? null;
+  const independentDest = destinationRaw
+    ? isIndependentBackupDestination(destinationRaw, config.gcsBucketName)
+    : true;
 
   if (!config.backupEnabled && !config.backupDestinationConfigured) {
     return {
@@ -619,13 +780,19 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       name: 'Backup',
       status: 'not_configured',
       testedAt: null,
-      summary: 'Rotina e destino de backup externo ainda não configurados.',
+      summary: 'Estratégia automatizada de backup (PostgreSQL + GCS) ainda não configurada.',
       blocker:
-        'As variáveis BACKUP_ENABLED e BACKUP_DESTINATION não estão configuradas e não há política automatizada declarada à aplicação.',
+        'BACKUP_ENABLED não está ativado e BACKUP_DESTINATION (destino independente) não foi definido.',
       nextAction:
-        'Habilitar retenção/snapshots no Neon PostgreSQL, definir BACKUP_DESTINATION (bucket secundário) e ativar BACKUP_ENABLED=true.',
+        'Configurar bucket independente com retenção/versionamento, habilitar backups no Neon e definir BACKUP_ENABLED=true e BACKUP_DESTINATION.',
       requiredVars,
-      metrics: baseMetrics,
+      metrics: [
+        { label: 'Política automatizada', value: 'Desabilitada' },
+        { label: 'Destino independente', value: 'Não definido' },
+        { label: 'Retenção / Versionamento', value: `${config.backupRetentionDays}d · ${config.backupVersioningEnabled ? 'Ativo' : 'Desativado'}` },
+        { label: 'Último backup concluído', value: 'Nenhum backup concluído' },
+        { label: 'Último teste de restauração', value: 'Nenhum teste registrado' },
+      ],
       canLiveTest: false,
     };
   }
@@ -638,49 +805,204 @@ async function diagnoseBackup(options: RunDiagnosticsOptions): Promise<Integrati
       status: 'configured',
       testedAt: null,
       summary: `Configuração de backup incompleta (falta ${missing}).`,
-      blocker: `Variável obrigatória ausente ou inativa para confirmação de backup: ${missing}.`,
-      nextAction: `Definir ${missing} no ambiente do servidor e executar o primeiro backup com registro de confirmação.`,
+      blocker: `Variável obrigatória ausente ou desativada: ${missing}.`,
+      nextAction: `Definir ${missing} e executar a primeira rotina automatizada com verificação de manifest SHA-256.`,
       requiredVars,
-      metrics: baseMetrics,
+      metrics: [
+        { label: 'Política automatizada', value: config.backupEnabled ? 'Habilitada' : 'Desabilitada' },
+        { label: 'Destino independente', value: config.backupDestinationConfigured ? 'Definido' : 'Não definido' },
+        { label: 'Retenção / Versionamento', value: `${config.backupRetentionDays}d · ${config.backupVersioningEnabled ? 'Ativo' : 'Desativado'}` },
+        { label: 'Último backup concluído', value: 'Configuração incompleta' },
+        { label: 'Último teste de restauração', value: 'Não verificado' },
+      ],
       canLiveTest: false,
     };
   }
 
-  if (backupAuditState === 'found' && lastBackupAt) {
+  if (!independentDest) {
+    return {
+      id: 'backup',
+      name: 'Backup',
+      status: 'error',
+      testedAt: new Date().toISOString(),
+      summary: 'Conflito crítico: destino de backup aponta para o mesmo bucket primário do GCS.',
+      blocker:
+        'BACKUP_DESTINATION coincide com o bucket primário GCS_BUCKET_NAME, violando o isolamento de falhas.',
+      nextAction:
+        'Alterar BACKUP_DESTINATION para um bucket e/ou região independente do armazenamento primário.',
+      requiredVars,
+      metrics: [
+        { label: 'Política automatizada', value: 'Habilitada' },
+        { label: 'Destino independente', value: 'Conflito com bucket primário' },
+        { label: 'Retenção / Versionamento', value: `${config.backupRetentionDays}d · ${config.backupVersioningEnabled ? 'Ativo' : 'Desativado'}` },
+        { label: 'Último backup concluído', value: 'Inválido (destino não independente)' },
+        { label: 'Último teste de restauração', value: 'Bloqueado' },
+      ],
+      canLiveTest: false,
+    };
+  }
+
+  if (options.isDevBypass) {
     return {
       id: 'backup',
       name: 'Backup',
       status: 'configured',
-      testedAt: new Date().toISOString(),
-      summary: `Backup configurado com última confirmação registrada em ${formatDateTimePtBr(lastBackupAt)}.`,
+      testedAt: null,
+      summary: 'Variáveis de backup configuradas (histórico real protegido no modo DEV_AUTH_BYPASS).',
       blocker:
-        'O sistema registra confirmações na auditoria, mas não executa teste ativo de restauração automática no destino externo.',
+        'Consulta às execuções reais (backup_runs), testes de restauração e alertas exige autenticação Firebase.',
       nextAction:
-        'Manter snapshots periódicos no Neon/GCS e validar periodicamente a restauração em ambiente isolado.',
+        'Autenticar-se via Google para inspecionar o histórico real de backups, alertas e restaurações.',
       requiredVars,
-      metrics: baseMetrics,
+      metrics: [
+        { label: 'Política automatizada', value: 'Habilitada' },
+        { label: 'Destino independente', value: 'Definido' },
+        { label: 'Retenção / Versionamento', value: `${config.backupRetentionDays}d · ${config.backupVersioningEnabled ? 'Ativo' : 'Desativado'}` },
+        { label: 'Último backup concluído', value: 'Ocultado em modo bypass' },
+        { label: 'Último teste de restauração', value: 'Ocultado em modo bypass' },
+      ],
       canLiveTest: false,
     };
   }
 
-  return {
-    id: 'backup',
-    name: 'Backup',
-    status: 'not_tested',
-    testedAt: null,
-    summary: 'Variáveis de backup configuradas, sem nenhum backup confirmado até o momento.',
-    blocker:
-      backupAuditState === 'bypass_protected'
-        ? 'Consulta ao histórico de confirmações no banco desativada durante DEV_AUTH_BYPASS.'
-        : backupAuditState === 'db_unavailable'
-          ? 'PostgreSQL não disponível para consultar o histórico de confirmações de backup (system.backup_confirmed).'
-          : 'Nenhum evento "system.backup_confirmed" foi encontrado na tabela audit_logs.',
-    nextAction:
-      'Executar o procedimento de backup externo no Neon/GCS e registrar a confirmação na trilha de auditoria.',
-    requiredVars,
-    metrics: baseMetrics,
-    canLiveTest: false,
-  };
+  if (!isDatabaseConfigured()) {
+    return {
+      id: 'backup',
+      name: 'Backup',
+      status: 'error',
+      testedAt: null,
+      summary: 'Backup habilitado, mas PostgreSQL não está conectado para consultar execuções reais.',
+      blocker: 'Sem PostgreSQL conectado não é possível validar backup_runs, checksums nem alertas.',
+      nextAction: 'Conectar DATABASE_URL e aplicar a migration 003.',
+      requiredVars,
+      metrics: [
+        { label: 'Política automatizada', value: 'Habilitada' },
+        { label: 'Destino independente', value: 'Definido' },
+        { label: 'Último backup concluído', value: 'Indisponível (sem PostgreSQL)' },
+        { label: 'Último teste de restauração', value: 'Indisponível (sem PostgreSQL)' },
+      ],
+      canLiveTest: false,
+    };
+  }
+
+  try {
+    const [lastCompleted, lastRestoreTest, openAlerts, recentRuns] = await Promise.all([
+      getLastCompletedBackupRun(),
+      getLastBackupRestoreTest(),
+      listBackupAlerts(false),
+      listBackupRuns(1),
+    ]);
+
+    const latestRun = recentRuns[0] ?? null;
+    const nowMs = Date.now();
+    const ageHours = lastCompleted?.completed_at
+      ? (nowMs - new Date(lastCompleted.completed_at).getTime()) / (1000 * 60 * 60)
+      : null;
+    const rpoExceeded = ageHours !== null && ageHours > config.backupMaxAgeHours;
+
+    const lastCompletedText = lastCompleted?.completed_at
+      ? `${formatDateTimePtBr(lastCompleted.completed_at)} (${lastCompleted.backup_scope})`
+      : 'Nenhum backup concluído';
+
+    const lastRestoreText = lastRestoreTest
+      ? `${formatDateTimePtBr(lastRestoreTest.tested_at)} · ${lastRestoreTest.status === 'passed' ? 'Aprovado' : 'Falhou'}`
+      : 'Nenhum teste registrado';
+
+    const metrics = [
+      { label: 'Política automatizada', value: 'Habilitada' },
+      { label: 'Destino independente', value: 'Definido' },
+      {
+        label: 'Retenção / Versionamento',
+        value: `${config.backupRetentionDays}d · ${config.backupVersioningEnabled ? 'Ativo' : 'Desativado'}`,
+      },
+      { label: 'Último backup concluído', value: lastCompletedText },
+      { label: 'Último teste de restauração', value: lastRestoreText },
+      { label: 'Alertas abertos', value: String(openAlerts.length) },
+    ];
+
+    if (openAlerts.length > 0 || latestRun?.status === 'failed' || lastRestoreTest?.status === 'failed' || rpoExceeded) {
+      const reasons: string[] = [];
+      if (openAlerts.length > 0) reasons.push(`${openAlerts.length} alerta(s) aberto(s): ${openAlerts[0].message}`);
+      if (latestRun?.status === 'failed') reasons.push('Última execução de backup falhou.');
+      if (lastRestoreTest?.status === 'failed') reasons.push('Último teste de restauração isolada falhou.');
+      if (rpoExceeded) reasons.push(`RPO excedido (> ${config.backupMaxAgeHours}h desde o último backup concluído).`);
+
+      return {
+        id: 'backup',
+        name: 'Backup',
+        status: 'error',
+        testedAt: new Date().toISOString(),
+        summary: 'Estratégia configurada com pendência crítica ou falha ativa de backup/restauração.',
+        blocker: reasons.join(' '),
+        nextAction:
+          'Investigar os alertas na aba "Backup e restauração", executar novo backup com manifest SHA-256 e validar restauração isolada.',
+        requiredVars,
+        metrics,
+        canLiveTest: true,
+      };
+    }
+
+    if (!lastCompleted) {
+      return {
+        id: 'backup',
+        name: 'Backup',
+        status: 'not_tested',
+        testedAt: new Date().toISOString(),
+        summary: 'Política de backup configurada, porém ainda sem nenhuma execução concluída com checksum.',
+        blocker: 'Nenhuma execução com status completed/verified e manifest_sha256 foi registrada em backup_runs.',
+        nextAction:
+          'Executar a rotina inicial de backup (PostgreSQL + GCS) e registrar o resultado via runner ou painel.',
+        requiredVars,
+        metrics,
+        canLiveTest: true,
+      };
+    }
+
+    if (!lastRestoreTest || !lastRestoreTest.integrity_verified) {
+      return {
+        id: 'backup',
+        name: 'Backup',
+        status: 'configured',
+        testedAt: new Date().toISOString(),
+        summary: `Último backup concluído em ${formatDateTimePtBr(lastCompleted.completed_at!)}, aguardando teste periódico de restauração.`,
+        blocker: 'Ainda não há teste de restauração em ambiente isolado com integridade verificada.',
+        nextAction:
+          'Executar um teste de restauração em ambiente isolado e registrar a verificação de integridade.',
+        requiredVars,
+        metrics,
+        canLiveTest: true,
+      };
+    }
+
+    return {
+      id: 'backup',
+      name: 'Backup',
+      status: 'connected',
+      testedAt: new Date().toISOString(),
+      summary: `Backup dentro do RPO (${config.backupMaxAgeHours}h), integridade SHA-256 e restauração isolada comprovadas.`,
+      blocker: null,
+      nextAction: null,
+      requiredVars,
+      metrics,
+      canLiveTest: true,
+    };
+  } catch (err) {
+    return {
+      id: 'backup',
+      name: 'Backup',
+      status: 'error',
+      testedAt: new Date().toISOString(),
+      summary: 'Erro ao consultar tabelas reais de backup no PostgreSQL.',
+      blocker: sanitizeDatabaseError(err),
+      nextAction: 'Executar a migration 003 (backup_runs, backup_restore_tests e backup_alerts).',
+      requiredVars,
+      metrics: [
+        { label: 'Política automatizada', value: 'Habilitada' },
+        { label: 'Último backup concluído', value: 'Erro de consulta' },
+      ],
+      canLiveTest: true,
+    };
+  }
 }
 
 export async function runIntegrationDiagnostics(
@@ -690,7 +1012,7 @@ export async function runIntegrationDiagnostics(
     diagnosePostgresql(options),
     diagnoseFirebaseAuth(options),
     diagnoseGoogleCloudStorage(options),
-    Promise.resolve(diagnoseAiApi()),
+    diagnoseAiIngestionApi(options),
     diagnoseBackup(options),
   ]);
 

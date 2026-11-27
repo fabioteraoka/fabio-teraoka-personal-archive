@@ -4,8 +4,9 @@ import {
   createDocument,
   createSource,
   findSourceBySha256,
+  updateSourcePipeline,
 } from '../repositories/sourceDocumentRepository.ts';
-import { getStorageService } from '../storage/StorageService.ts';
+import { getStorageService, type IStorageService } from '../storage/StorageService.ts';
 
 export interface ImporterDescriptor {
   kind: SourceKind;
@@ -21,7 +22,7 @@ export const IMPORTER_REGISTRY: ImporterDescriptor[] = [
     label: 'ZIP do ChatGPT',
     acceptedExtensions: ['.zip'],
     readyForAutoParse: false,
-    notes: 'Registra e valida integridade do pacote original; parser automático previsto para a fase 2.',
+    notes: 'Registra e valida integridade do pacote original; exige preservação no GCS para concluir importação.',
   },
   {
     kind: 'google_takeout',
@@ -63,14 +64,14 @@ export const IMPORTER_REGISTRY: ImporterDescriptor[] = [
     label: 'Texto TXT',
     acceptedExtensions: ['.txt'],
     readyForAutoParse: true,
-    notes: 'Texto simples validado com preservação de conteúdo e hash SHA-256.',
+    notes: 'Texto simples validado, preservado no GCS e indexado para busca.',
   },
   {
     kind: 'markdown',
     label: 'Markdown',
     acceptedExtensions: ['.md', '.markdown'],
     readyForAutoParse: true,
-    notes: 'Documento Markdown preservado com leitura segura do texto original.',
+    notes: 'Documento Markdown preservado no GCS com leitura segura do texto original.',
   },
   {
     kind: 'image',
@@ -82,123 +83,267 @@ export const IMPORTER_REGISTRY: ImporterDescriptor[] = [
 ];
 
 export interface ImportExecutionResult {
+  completed: boolean;
   duplicate: boolean;
   source: SourceRecord;
   storageMessage?: string;
 }
 
-export async function processSourceImport(params: {
-  ownerUserId: string;
-  actorEmail: string;
-  sourceKind: SourceKind;
-  title: string;
-  description?: string | null;
-  categoryId?: string | null;
-  projectId?: string | null;
-  file?: Express.Multer.File;
-}): Promise<ImportExecutionResult> {
-  const storage = getStorageService();
+export interface ImportServiceDeps {
+  storage?: IStorageService;
+  findSourceBySha256?: typeof findSourceBySha256;
+  createSource?: typeof createSource;
+  updateSourcePipeline?: typeof updateSourcePipeline;
+  createDocument?: typeof createDocument;
+  recordAuditLog?: typeof recordAuditLog;
+}
 
-  let sha256Hash: string | null = null;
-  let storageProvider: 'gcs' | 'unconfigured' = 'unconfigured';
-  let storageObjectKey: string | null = null;
-  let storageMessage: string | undefined;
-  let extractedText: string | null = null;
+export async function processSourceImport(
+  params: {
+    ownerUserId: string;
+    actorEmail: string;
+    sourceKind: SourceKind;
+    title: string;
+    description?: string | null;
+    categoryId?: string | null;
+    projectId?: string | null;
+    file?: Express.Multer.File;
+  },
+  deps: ImportServiceDeps = {}
+): Promise<ImportExecutionResult> {
+  const storage = deps.storage ?? getStorageService();
+  const findBySha = deps.findSourceBySha256 ?? findSourceBySha256;
+  const insertSource = deps.createSource ?? createSource;
+  const patchSource = deps.updateSourcePipeline ?? updateSourcePipeline;
+  const insertDocument = deps.createDocument ?? createDocument;
+  const writeAudit = deps.recordAuditLog ?? recordAuditLog;
 
-  if (params.file) {
-    sha256Hash = storage.computeSha256(params.file.buffer);
+  if (!params.file) {
+    // Cadastro prévio apenas de metadados (sem arquivo binário)
+    const nowIso = new Date().toISOString();
+    const source = await insertSource(params.ownerUserId, {
+      category_id: params.categoryId ?? null,
+      project_id: params.projectId ?? null,
+      source_kind: params.sourceKind,
+      title: params.title,
+      description: params.description ?? null,
+      storage_provider: 'unconfigured',
+      storage_object_key: null,
+      import_status: 'registered',
+      pipeline_stage: 'db_registered',
+      db_registered_at: nowIso,
+      origin_type: 'extracted_from_document',
+      validation_status: 'pending',
+      metadata: {
+        importer: params.sourceKind,
+        metadataOnly: true,
+      },
+    });
 
-    const existing = await findSourceBySha256(sha256Hash);
-    if (existing) {
-      await recordAuditLog({
-        actorUserId: params.ownerUserId,
-        actorEmail: params.actorEmail,
-        action: 'import.duplicate_skipped',
-        resourceType: 'source',
-        resourceId: existing.id,
-        summary: `Importação idempotente ignorou arquivo duplicado "${params.file.originalname}" (SHA-256 coincidente).`,
+    await writeAudit({
+      actorUserId: params.ownerUserId,
+      actorEmail: params.actorEmail,
+      action: 'import.metadata_registered',
+      resourceType: 'source',
+      resourceId: source.id,
+      summary: `Fonte pré-cadastrada sem arquivo físico: "${source.title}" (${params.sourceKind}).`,
+    });
+
+    return {
+      completed: true,
+      duplicate: false,
+      source,
+      storageMessage: 'Fonte registrada apenas com metadados (nenhum arquivo enviado).',
+    };
+  }
+
+  // Etapa 1: Arquivo recebido
+  const fileReceivedAt = new Date().toISOString();
+
+  // Etapa 2: Arquivo validado + SHA-256
+  const sha256Hash = storage.computeSha256(params.file.buffer);
+  const fileValidatedAt = new Date().toISOString();
+
+  const existing = await findBySha(sha256Hash);
+  if (existing && existing.storage_object_key && existing.import_status !== 'storage_failed') {
+    await writeAudit({
+      actorUserId: params.ownerUserId,
+      actorEmail: params.actorEmail,
+      action: 'import.duplicate_skipped',
+      resourceType: 'source',
+      resourceId: existing.id,
+      summary: `Importação idempotente ignorou arquivo duplicado "${params.file.originalname}" (SHA-256 coincidente).`,
+    });
+    return {
+      completed: true,
+      duplicate: true,
+      source: existing,
+      storageMessage:
+        'Arquivo idêntico já preservado no GCS anteriormente (verificado por SHA-256). Nenhum dado foi duplicado.',
+    };
+  }
+
+  // Etapa 3: Registrado no PostgreSQL (ou reaproveitamento de tentativa anterior que falhou no GCS)
+  const dbRegisteredAt = new Date().toISOString();
+  let source = existing
+    ? await patchSource(existing.id, {
+        import_status: 'registered',
+        pipeline_stage: 'db_registered',
+        storage_object_key: null,
+        storage_error: null,
+      })
+    : await insertSource(params.ownerUserId, {
+        category_id: params.categoryId ?? null,
+        project_id: params.projectId ?? null,
+        source_kind: params.sourceKind,
+        title: params.title,
+        description: params.description ?? null,
+        original_filename: params.file.originalname,
+        mime_type: params.file.mimetype,
+        file_size_bytes: params.file.size,
+        sha256_hash: sha256Hash,
+        storage_provider: 'unconfigured',
+        storage_object_key: null,
+        import_status: 'registered',
+        pipeline_stage: 'db_registered',
+        file_received_at: fileReceivedAt,
+        file_validated_at: fileValidatedAt,
+        db_registered_at: dbRegisteredAt,
+        origin_type: 'extracted_from_document',
+        validation_status: 'pending',
+        metadata: {
+          importer: params.sourceKind,
+        },
       });
-      return {
-        duplicate: true,
-        source: existing,
-        storageMessage: 'Arquivo idêntico já registrado anteriormente (verificado por SHA-256). Nenhum dado foi duplicado.',
-      };
-    }
 
-    const stored = await storage.storeOriginalFile({
+  // Etapa 4: Preservação obrigatória no Google Cloud Storage
+  let stored;
+  try {
+    stored = await storage.storeOriginalFile({
       buffer: params.file.buffer,
       originalFilename: params.file.originalname,
       mimeType: params.file.mimetype,
       sourceKind: params.sourceKind,
     });
+  } catch (err) {
+    const failureReason =
+      err instanceof Error ? err.message.slice(0, 220) : 'Falha ao enviar arquivo original para o GCS.';
+    source = await patchSource(source.id, {
+      storage_provider: 'unconfigured',
+      storage_object_key: null,
+      import_status: 'storage_failed',
+      pipeline_stage: 'storage_failed',
+      storage_error: failureReason,
+    });
 
-    storageProvider = stored.provider;
-    storageObjectKey = stored.objectKey;
-    storageMessage = stored.message;
+    await writeAudit({
+      actorUserId: params.ownerUserId,
+      actorEmail: params.actorEmail,
+      action: 'import.storage_failed',
+      resourceType: 'source',
+      resourceId: source.id,
+      summary: `Importação bloqueada: arquivo "${params.file.originalname}" não foi preservado no GCS (${failureReason}).`,
+    });
 
-    if (params.sourceKind === 'txt' || params.sourceKind === 'markdown') {
-      const text = params.file.buffer.toString('utf8');
-      extractedText = text.slice(0, 150000);
-    }
+    return {
+      completed: false,
+      duplicate: false,
+      source,
+      storageMessage: failureReason,
+    };
   }
 
-  const importStatus = storageObjectKey ? 'stored' : 'registered';
+  if (!stored.stored || !stored.objectKey) {
+    const failureReason =
+      stored.message ??
+      'Google Cloud Storage não configurado ou indisponível: importação não pode ser concluída sem preservar o arquivo original.';
+    source = await patchSource(source.id, {
+      storage_provider: 'unconfigured',
+      storage_object_key: null,
+      import_status: 'storage_failed',
+      pipeline_stage: 'storage_failed',
+      storage_error: failureReason,
+    });
 
-  const source = await createSource(params.ownerUserId, {
-    category_id: params.categoryId ?? null,
-    project_id: params.projectId ?? null,
-    source_kind: params.sourceKind,
-    title: params.title,
-    description: params.description ?? null,
-    original_filename: params.file?.originalname ?? null,
-    mime_type: params.file?.mimetype ?? null,
-    file_size_bytes: params.file?.size ?? null,
-    sha256_hash: sha256Hash,
-    storage_provider: storageProvider,
-    storage_object_key: storageObjectKey,
-    import_status: importStatus,
-    origin_type: 'extracted_from_document',
-    validation_status: 'pending',
-    metadata: {
-      importer: params.sourceKind,
-      storageNote: storageMessage ?? null,
-    },
+    await writeAudit({
+      actorUserId: params.ownerUserId,
+      actorEmail: params.actorEmail,
+      action: 'import.storage_failed',
+      resourceType: 'source',
+      resourceId: source.id,
+      summary: `Importação não concluída: arquivo "${params.file.originalname}" sem preservação no GCS.`,
+    });
+
+    return {
+      completed: false,
+      duplicate: false,
+      source,
+      storageMessage: failureReason,
+    };
+  }
+
+  const gcsStoredAt = new Date().toISOString();
+  source = await patchSource(source.id, {
+    storage_provider: 'gcs',
+    storage_object_key: stored.objectKey,
+    import_status: 'stored',
+    pipeline_stage: 'gcs_stored',
+    gcs_stored_at: gcsStoredAt,
+    storage_error: null,
   });
 
-  if (params.file) {
-    await createDocument(params.ownerUserId, {
-      source_id: source.id,
-      category_id: params.categoryId ?? null,
-      project_id: params.projectId ?? null,
-      title: params.title,
-      description: params.description ?? null,
-      document_type: params.sourceKind,
-      original_filename: params.file.originalname,
-      mime_type: params.file.mimetype,
-      file_size_bytes: params.file.size,
-      sha256_hash: sha256Hash,
-      storage_object_key: storageObjectKey,
-      original_content: extractedText,
-      summary: null,
-      origin_type: 'extracted_from_document',
-      validation_status: 'pending',
-      privacy_level: 'private',
-      document_date: null,
+  // Etapa 5: Conteúdo extraído e indexado (quando aplicável)
+  const canExtractText = params.sourceKind === 'txt' || params.sourceKind === 'markdown';
+  const extractedText = canExtractText
+    ? params.file.buffer.toString('utf8').slice(0, 150000)
+    : null;
+
+  await insertDocument(params.ownerUserId, {
+    source_id: source.id,
+    category_id: params.categoryId ?? null,
+    project_id: params.projectId ?? null,
+    title: params.title,
+    description: params.description ?? null,
+    document_type: params.sourceKind,
+    original_filename: params.file.originalname,
+    mime_type: params.file.mimetype,
+    file_size_bytes: params.file.size,
+    sha256_hash: sha256Hash,
+    storage_object_key: stored.objectKey,
+    original_content: extractedText,
+    summary: null,
+    origin_type: 'extracted_from_document',
+    validation_status: 'pending',
+    privacy_level: 'private',
+    document_date: null,
+  });
+
+  if (canExtractText) {
+    const contentIndexedAt = new Date().toISOString();
+    source = await patchSource(source.id, {
+      storage_object_key: stored.objectKey,
+      import_status: 'processed',
+      pipeline_stage: 'extracted_indexed',
+      content_indexed_at: contentIndexedAt,
+      storage_error: null,
     });
   }
 
-  await recordAuditLog({
+  await writeAudit({
     actorUserId: params.ownerUserId,
     actorEmail: params.actorEmail,
-    action: 'import.registered',
+    action: 'import.completed',
     resourceType: 'source',
     resourceId: source.id,
-    summary: `Fonte "${source.title}" (${params.sourceKind}) registrada com integridade SHA-256.`,
+    summary: `Fonte "${source.title}" (${params.sourceKind}) preservada no GCS com integridade SHA-256.`,
   });
 
   return {
+    completed: true,
     duplicate: false,
     source,
-    storageMessage,
+    storageMessage: canExtractText
+      ? 'Arquivo preservado no GCS, conteúdo textual extraído e indexado no PostgreSQL.'
+      : 'Arquivo original preservado no GCS e catalogado no PostgreSQL.',
   };
 }

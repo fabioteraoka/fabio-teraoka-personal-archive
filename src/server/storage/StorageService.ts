@@ -22,8 +22,20 @@ export interface StorageStatus {
 export interface StorageConnectionTestResult {
   tested: boolean;
   ok: boolean;
+  writeOk: boolean;
+  readOk: boolean;
+  integrityOk: boolean;
+  cleanupOk: boolean;
+  probeObjectKey?: string;
+  cleanupError?: string;
   latencyMs?: number;
   error?: string;
+}
+
+export interface StorageProbeAdapter {
+  saveObject(objectKey: string, content: Buffer, contentType: string): Promise<void>;
+  readObject(objectKey: string): Promise<Buffer>;
+  deleteObject(objectKey: string): Promise<void>;
 }
 
 export interface IStorageService {
@@ -47,6 +59,119 @@ export interface IStorageService {
 function sanitizeFilename(filename: string): string {
   const base = path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, '_');
   return base.slice(0, 120) || 'arquivo';
+}
+
+function sanitizeGcsError(err: unknown): string {
+  const rawMessage = err instanceof Error ? err.message : 'Falha desconhecida ao acessar o GCS.';
+  if (rawMessage.includes('Could not load the default credentials')) {
+    return 'Credenciais GCP ausentes (Application Default Credentials / GOOGLE_APPLICATION_CREDENTIALS).';
+  }
+  return rawMessage.slice(0, 200);
+}
+
+export async function executeStorageProbe(
+  adapter: StorageProbeAdapter,
+  timeoutMs = 8000
+): Promise<StorageConnectionTestResult> {
+  const startedAt = Date.now();
+  const probeId = crypto.randomUUID();
+  const probeObjectKey = `_diagnostics/probe_${Date.now()}_${probeId}.txt`;
+  const payload = Buffer.from(
+    `ft-archive-gcs-probe:${probeId}:${new Date().toISOString()}\n`,
+    'utf8'
+  );
+  const expectedSha256 = crypto.createHash('sha256').update(payload).digest('hex');
+
+  const withTimeout = <T>(promise: Promise<T>, label: string): Promise<T> =>
+    Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error(`Tempo limite excedido (${label}).`)), timeoutMs);
+      }),
+    ]);
+
+  let writeOk = false;
+  let readOk = false;
+  let integrityOk = false;
+  let cleanupOk = false;
+  let cleanupError: string | undefined;
+
+  try {
+    await withTimeout(
+      adapter.saveObject(probeObjectKey, payload, 'text/plain; charset=utf-8'),
+      'gravação no bucket'
+    );
+    writeOk = true;
+
+    const downloaded = await withTimeout(
+      adapter.readObject(probeObjectKey),
+      'leitura de verificação no bucket'
+    );
+    readOk = true;
+
+    const actualSha256 = crypto.createHash('sha256').update(downloaded).digest('hex');
+    integrityOk = actualSha256 === expectedSha256;
+
+    try {
+      await withTimeout(adapter.deleteObject(probeObjectKey), 'limpeza de arquivo temporário');
+      cleanupOk = true;
+    } catch (delErr) {
+      cleanupOk = false;
+      cleanupError = `Arquivo temporário "${probeObjectKey}" gravado, mas a limpeza falhou: ${sanitizeGcsError(delErr)}`;
+      console.warn('[GCS Diagnostic] Falha ao remover objeto temporário:', cleanupError);
+    }
+
+    if (!integrityOk) {
+      return {
+        tested: true,
+        ok: false,
+        writeOk,
+        readOk,
+        integrityOk: false,
+        cleanupOk,
+        probeObjectKey,
+        cleanupError,
+        latencyMs: Date.now() - startedAt,
+        error: 'O objeto gravado e lido do GCS apresentou divergência de hash SHA-256.',
+      };
+    }
+
+    return {
+      tested: true,
+      ok: true,
+      writeOk,
+      readOk,
+      integrityOk,
+      cleanupOk,
+      probeObjectKey,
+      cleanupError,
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    if (writeOk) {
+      try {
+        await withTimeout(adapter.deleteObject(probeObjectKey), 'limpeza após falha');
+        cleanupOk = true;
+      } catch (delErr) {
+        cleanupOk = false;
+        cleanupError = `Falha na limpeza de "${probeObjectKey}": ${sanitizeGcsError(delErr)}`;
+        console.warn('[GCS Diagnostic] Falha na limpeza após erro:', cleanupError);
+      }
+    }
+
+    return {
+      tested: true,
+      ok: false,
+      writeOk,
+      readOk,
+      integrityOk,
+      cleanupOk,
+      probeObjectKey: writeOk ? probeObjectKey : undefined,
+      cleanupError,
+      latencyMs: Date.now() - startedAt,
+      error: sanitizeGcsError(err),
+    };
+  }
 }
 
 class GoogleCloudStorageService implements IStorageService {
@@ -78,46 +203,36 @@ class GoogleCloudStorageService implements IStorageService {
       return {
         tested: false,
         ok: false,
+        writeOk: false,
+        readOk: false,
+        integrityOk: false,
+        cleanupOk: false,
         error: 'Bucket GCS não configurado (GCS_BUCKET_NAME ausente).',
       };
     }
 
-    const startedAt = Date.now();
-    try {
-      const bucket = this.storage.bucket(this.bucketName);
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error('Tempo limite excedido ao consultar o bucket GCS.')), 5000);
-      });
-      const [exists] = await Promise.race([bucket.exists(), timeoutPromise]);
-      const latencyMs = Date.now() - startedAt;
+    const bucket = this.storage.bucket(this.bucketName);
 
-      if (!exists) {
-        return {
-          tested: true,
-          ok: false,
-          latencyMs,
-          error: 'O bucket configurado não foi encontrado ou não está acessível pelas credenciais atuais.',
-        };
-      }
-
-      return {
-        tested: true,
-        ok: true,
-        latencyMs,
-      };
-    } catch (err) {
-      const rawMessage = err instanceof Error ? err.message : 'Falha desconhecida ao acessar o GCS.';
-      const safeMessage = rawMessage.includes('Could not load the default credentials')
-        ? 'Credenciais GCP ausentes (Application Default Credentials / GOOGLE_APPLICATION_CREDENTIALS).'
-        : rawMessage.slice(0, 180);
-
-      return {
-        tested: true,
-        ok: false,
-        latencyMs: Date.now() - startedAt,
-        error: safeMessage,
-      };
-    }
+    return executeStorageProbe({
+      saveObject: async (objectKey, content, contentType) => {
+        await bucket.file(objectKey).save(content, {
+          resumable: false,
+          contentType,
+          metadata: {
+            metadata: {
+              purpose: 'diagnostic_probe',
+            },
+          },
+        });
+      },
+      readObject: async (objectKey) => {
+        const [contents] = await bucket.file(objectKey).download();
+        return contents;
+      },
+      deleteObject: async (objectKey) => {
+        await bucket.file(objectKey).delete({ ignoreNotFound: false });
+      },
+    });
   }
 
   computeSha256(buffer: Buffer): string {
@@ -141,7 +256,7 @@ class GoogleCloudStorageService implements IStorageService {
         sha256Hash,
         sizeBytes,
         message:
-          'Google Cloud Storage não configurado (GCS_BUCKET_NAME ausente). Apenas os metadados e o hash SHA-256 foram validados.',
+          'Google Cloud Storage não configurado (GCS_BUCKET_NAME ausente). O arquivo original não foi armazenado no GCS.',
       };
     }
 
@@ -165,6 +280,11 @@ class GoogleCloudStorageService implements IStorageService {
         },
       },
     });
+
+    const [exists] = await file.exists();
+    if (!exists) {
+      throw new Error('Falha ao confirmar persistência do arquivo original no Google Cloud Storage.');
+    }
 
     return {
       stored: true,

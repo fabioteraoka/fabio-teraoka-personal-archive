@@ -95,6 +95,98 @@ export interface DiagnosticsReport {
   integrations: IntegrationDiagnostic[];
 }
 
+export type AiSourceApp = 'chatgpt' | 'gemini' | 'grok' | 'claude' | 'custom';
+export type AiIngestionScope = 'ingest:conversation' | 'ingest:knowledge' | 'ingest:document';
+export type AiIngestionTargetKind = 'conversation' | 'knowledge_note' | 'document';
+export type AiReviewStatus = 'pending_review' | 'approved' | 'rejected';
+
+export interface AiIntegrationKey {
+  id: string;
+  name: string;
+  source_app: AiSourceApp;
+  key_prefix: string;
+  scopes: AiIngestionScope[];
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface AiIngestionQueueItem {
+  id: string;
+  integration_key_id: string | null;
+  source_app: AiSourceApp;
+  external_id: string;
+  idempotency_key: string | null;
+  target_kind: AiIngestionTargetKind;
+  title: string;
+  raw_content: Record<string, unknown>;
+  payload_sha256: string;
+  captured_at: string;
+  review_status: AiReviewStatus;
+  origin_type: 'ai_generated';
+  promoted_resource_type: string | null;
+  promoted_resource_id: string | null;
+  reviewed_at: string | null;
+  review_notes: string | null;
+  created_at: string;
+}
+
+export interface BackupRun {
+  id: string;
+  backup_scope: 'postgresql' | 'gcs_originals' | 'full';
+  trigger_type: 'scheduled' | 'manual' | 'external_runner';
+  status: 'running' | 'completed' | 'verified' | 'failed';
+  destination_uri: string;
+  retention_days: number;
+  versioning_enabled: boolean;
+  manifest_sha256: string | null;
+  size_bytes: number | null;
+  records_count: number | null;
+  error_message: string | null;
+  started_at: string;
+  completed_at: string | null;
+  verified_at: string | null;
+  created_at: string;
+}
+
+export interface BackupRestoreTest {
+  id: string;
+  backup_run_id: string | null;
+  isolated_environment: string;
+  status: 'passed' | 'failed';
+  integrity_verified: boolean;
+  duration_ms: number | null;
+  notes: string | null;
+  tested_at: string;
+}
+
+export interface BackupAlert {
+  id: string;
+  severity: 'warning' | 'critical';
+  alert_type: 'backup_failed' | 'rpo_exceeded' | 'integrity_mismatch' | 'restore_test_failed';
+  message: string;
+  backup_run_id: string | null;
+  resolved_at: string | null;
+  created_at: string;
+}
+
+export interface BackupOverview {
+  policy: {
+    enabled: boolean;
+    destinationConfigured: boolean;
+    retentionDays: number;
+    versioningEnabled: boolean;
+    maxAgeHours: number;
+    runnerTokenConfigured: boolean;
+  };
+  lastCompletedBackup: BackupRun | null;
+  lastRestoreTest: BackupRestoreTest | null;
+  runs: BackupRun[];
+  restoreTests: BackupRestoreTest[];
+  alerts: BackupAlert[];
+}
+
 export interface AuthenticatedUser {
   id: string;
   firebaseUid: string;
@@ -135,6 +227,14 @@ export interface Project {
   updated_at: string;
 }
 
+export type FilePipelineStage =
+  | 'received'
+  | 'validated'
+  | 'db_registered'
+  | 'gcs_stored'
+  | 'extracted_indexed'
+  | 'storage_failed';
+
 export interface SourceRecord {
   id: string;
   category_id: string | null;
@@ -152,6 +252,13 @@ export interface SourceRecord {
   storage_object_key: string | null;
   processed_object_key: string | null;
   import_status: string;
+  pipeline_stage?: FilePipelineStage;
+  file_received_at?: string | null;
+  file_validated_at?: string | null;
+  db_registered_at?: string | null;
+  gcs_stored_at?: string | null;
+  content_indexed_at?: string | null;
+  storage_error?: string | null;
   origin_type: OriginType;
   validation_status: ValidationStatus;
   privacy_level: PrivacyLevel;

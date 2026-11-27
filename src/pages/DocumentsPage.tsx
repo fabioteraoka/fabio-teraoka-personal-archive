@@ -7,6 +7,7 @@ import { apiRequest } from '../services/apiClient';
 import type {
   Category,
   DocumentRecord,
+  FilePipelineStage,
   Project,
   SourceKind,
   SourceRecord,
@@ -19,6 +20,15 @@ import {
   SOURCE_KIND_LABELS,
   VALIDATION_LABELS,
 } from '../utilities/formatters';
+
+const PIPELINE_STAGE_LABELS: Record<FilePipelineStage, string> = {
+  received: '1/5 Recebido',
+  validated: '2/5 Validado (SHA-256)',
+  db_registered: '3/5 Registrado no PostgreSQL',
+  gcs_stored: '4/5 Preservado no GCS',
+  extracted_indexed: '5/5 Extraído e indexado',
+  storage_failed: 'Bloqueado · Falha ao preservar no GCS',
+};
 
 interface ImporterDescriptor {
   kind: SourceKind;
@@ -108,6 +118,7 @@ export function DocumentsPage() {
       if (selectedFile) formData.append('file', selectedFile);
 
       const res = await apiRequest<{
+        completed: boolean;
         duplicate: boolean;
         source: SourceRecord;
         storageMessage?: string;
@@ -122,15 +133,16 @@ export function DocumentsPage() {
       setSelectedFile(null);
       setFeedback(
         res.duplicate
-          ? 'Arquivo duplicado detectado por SHA-256: o registro original foi preservado sem duplicação.'
+          ? 'Arquivo duplicado detectado por SHA-256: o registro original preservado foi mantido sem duplicação.'
           : res.storageMessage
-          ? `Fonte registrada no banco. ${res.storageMessage}`
-          : 'Arquivo validado, hash SHA-256 gerado e enviado ao armazenamento.'
+          ? res.storageMessage
+          : 'Arquivo validado, hash SHA-256 gerado e preservado no Google Cloud Storage.'
       );
       setActiveTab('imports');
       await loadData();
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : 'Falha na importação.');
+      void loadData();
     } finally {
       setUploading(false);
     }
@@ -348,36 +360,61 @@ export function DocumentsPage() {
                   <tr>
                     <th className="px-4 py-3">Fonte</th>
                     <th className="px-4 py-3">Formato</th>
-                    <th className="px-4 py-3">Armazenamento</th>
+                    <th className="px-4 py-3">Etapa de integridade</th>
                     <th className="px-4 py-3">SHA-256</th>
                     <th className="px-4 py-3 text-right">Registrado em</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                  {sources.map((src) => (
-                    <tr key={src.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="px-4 py-3.5">
-                        <p className="font-medium text-slate-900 dark:text-slate-100">{src.title}</p>
-                        {src.original_filename && (
-                          <p className="font-mono text-xs text-slate-500">{src.original_filename}</p>
-                        )}
-                      </td>
-                      <td className="px-4 py-3.5 text-xs text-slate-600 dark:text-slate-300">
-                        {SOURCE_KIND_LABELS[src.source_kind]}
-                      </td>
-                      <td className="px-4 py-3.5 text-xs text-slate-600 dark:text-slate-300">
-                        {src.storage_provider === 'gcs'
-                          ? 'Google Cloud Storage'
-                          : 'Aguardando bucket GCS (somente metadados)'}
-                      </td>
-                      <td className="px-4 py-3.5 font-mono text-xs text-slate-500">
-                        {shortHash(src.sha256_hash)}
-                      </td>
-                      <td className="px-4 py-3.5 text-right font-mono text-xs tabular-nums text-slate-500">
-                        {formatDateTimeBR(src.created_at)}
-                      </td>
-                    </tr>
-                  ))}
+                  {sources.map((src) => {
+                    const stage: FilePipelineStage =
+                      src.pipeline_stage ??
+                      (src.import_status === 'processed'
+                        ? 'extracted_indexed'
+                        : src.storage_object_key
+                          ? 'gcs_stored'
+                          : src.import_status === 'storage_failed'
+                            ? 'storage_failed'
+                            : 'db_registered');
+
+                    return (
+                      <tr key={src.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="px-4 py-3.5">
+                          <p className="font-medium text-slate-900 dark:text-slate-100">{src.title}</p>
+                          {src.original_filename && (
+                            <p className="font-mono text-xs text-slate-500">{src.original_filename}</p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs text-slate-600 dark:text-slate-300">
+                          {SOURCE_KIND_LABELS[src.source_kind]}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs">
+                          <p
+                            className={`font-medium ${
+                              stage === 'storage_failed'
+                                ? 'text-rose-700 dark:text-rose-400'
+                                : stage === 'gcs_stored' || stage === 'extracted_indexed'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {PIPELINE_STAGE_LABELS[stage]}
+                          </p>
+                          {src.storage_error && (
+                            <p className="mt-0.5 text-[11px] text-rose-600 dark:text-rose-400">
+                              {src.storage_error}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3.5 font-mono text-xs text-slate-500">
+                          {shortHash(src.sha256_hash)}
+                        </td>
+                        <td className="px-4 py-3.5 text-right font-mono text-xs tabular-nums text-slate-500">
+                          {formatDateTimeBR(src.created_at)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -392,8 +429,8 @@ export function DocumentsPage() {
         title="Registrar e validar importação"
         description={
           systemStatus?.storage.configured
-            ? `Bucket GCS conectado. Limite de upload: ${systemStatus.storage.maxUploadSizeMb} MB.`
-            : 'Google Cloud Storage não configurado no momento: o arquivo será validado com SHA-256 e os metadados serão preservados no PostgreSQL sem simular envio externo.'
+            ? `Bucket GCS configurado. Limite de upload: ${systemStatus.storage.maxUploadSizeMb} MB. A importação só será concluída após preservação no GCS.`
+            : 'Google Cloud Storage não configurado: você pode cadastrar metadados sem arquivo, mas envios com arquivo físico serão bloqueados até o GCS estar ativo.'
         }
       >
         <form onSubmit={handleImportSubmit} className="space-y-4">

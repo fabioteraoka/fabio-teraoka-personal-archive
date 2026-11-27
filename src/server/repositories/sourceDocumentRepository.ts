@@ -1,4 +1,4 @@
-import type { DocumentRecord, SourceRecord } from '../../types/archive.ts';
+import type { DocumentRecord, FilePipelineStage, SourceRecord } from '../../types/archive.ts';
 import { query } from '../database/pool.ts';
 
 export async function listSources(): Promise<SourceRecord[]> {
@@ -35,6 +35,13 @@ export async function createSource(
     storage_provider: string;
     storage_object_key?: string | null;
     import_status: string;
+    pipeline_stage?: FilePipelineStage;
+    file_received_at?: string | null;
+    file_validated_at?: string | null;
+    db_registered_at?: string | null;
+    gcs_stored_at?: string | null;
+    content_indexed_at?: string | null;
+    storage_error?: string | null;
     origin_type?: string;
     validation_status?: string;
     metadata?: Record<string, unknown>;
@@ -44,8 +51,16 @@ export async function createSource(
     `INSERT INTO sources (
        owner_user_id, category_id, project_id, source_kind, title, description,
        original_filename, mime_type, file_size_bytes, sha256_hash,
-       storage_provider, storage_object_key, import_status, origin_type, validation_status, privacy_level, metadata
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'private', $16::jsonb)
+       storage_provider, storage_object_key, import_status, pipeline_stage,
+       file_received_at, file_validated_at, db_registered_at, gcs_stored_at, content_indexed_at,
+       storage_error, origin_type, validation_status, privacy_level, metadata
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6,
+       $7, $8, $9, $10,
+       $11, $12, $13, $14,
+       $15, $16, $17, $18, $19,
+       $20, $21, $22, 'private', $23::jsonb
+     )
      RETURNING *`,
     [
       ownerUserId,
@@ -61,9 +76,57 @@ export async function createSource(
       input.storage_provider,
       input.storage_object_key ?? null,
       input.import_status,
+      input.pipeline_stage ?? 'db_registered',
+      input.file_received_at ?? null,
+      input.file_validated_at ?? null,
+      input.db_registered_at ?? new Date().toISOString(),
+      input.gcs_stored_at ?? null,
+      input.content_indexed_at ?? null,
+      input.storage_error ?? null,
       input.origin_type ?? 'extracted_from_document',
       input.validation_status ?? 'pending',
       JSON.stringify(input.metadata ?? {}),
+    ]
+  );
+  return res.rows[0];
+}
+
+export async function updateSourcePipeline(
+  id: string,
+  patch: {
+    storage_provider?: string;
+    storage_object_key?: string | null;
+    import_status: string;
+    pipeline_stage: FilePipelineStage;
+    gcs_stored_at?: string | null;
+    content_indexed_at?: string | null;
+    storage_error?: string | null;
+    metadata?: Record<string, unknown>;
+  }
+): Promise<SourceRecord> {
+  const res = await query<SourceRecord>(
+    `UPDATE sources
+     SET storage_provider = COALESCE($2, storage_provider),
+         storage_object_key = $3,
+         import_status = $4,
+         pipeline_stage = $5,
+         gcs_stored_at = COALESCE($6, gcs_stored_at),
+         content_indexed_at = COALESCE($7, content_indexed_at),
+         storage_error = $8,
+         metadata = COALESCE($9::jsonb, metadata),
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING *`,
+    [
+      id,
+      patch.storage_provider ?? null,
+      patch.storage_object_key ?? null,
+      patch.import_status,
+      patch.pipeline_stage,
+      patch.gcs_stored_at ?? null,
+      patch.content_indexed_at ?? null,
+      patch.storage_error ?? null,
+      patch.metadata ? JSON.stringify(patch.metadata) : null,
     ]
   );
   return res.rows[0];

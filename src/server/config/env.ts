@@ -24,6 +24,11 @@ export interface AppServerConfig {
   geminiApiKeyConfigured: boolean;
   backupEnabled: boolean;
   backupDestinationConfigured: boolean;
+  backupRetentionDays: number;
+  backupVersioningEnabled: boolean;
+  backupMaxAgeHours: number;
+  backupRunnerToken: string | null;
+  backupRunnerTokenConfigured: boolean;
 }
 
 function cleanEnv(value: string | undefined): string | null {
@@ -72,6 +77,9 @@ export function getServerConfig(): AppServerConfig {
     firebaseClientVars.appId;
 
   const parsedMaxMb = Number.parseInt(process.env.MAX_UPLOAD_SIZE_MB ?? '50', 10);
+  const parsedRetentionDays = Number.parseInt(process.env.BACKUP_RETENTION_DAYS ?? '30', 10);
+  const parsedMaxAgeHours = Number.parseInt(process.env.BACKUP_MAX_AGE_HOURS ?? '24', 10);
+  const backupRunnerToken = cleanEnv(process.env.BACKUP_RUNNER_TOKEN);
 
   return {
     port: Number.parseInt(process.env.PORT ?? '3000', 10) || 3000,
@@ -92,5 +100,12 @@ export function getServerConfig(): AppServerConfig {
     geminiApiKeyConfigured: Boolean(cleanEnv(process.env.GEMINI_API_KEY)),
     backupEnabled: cleanEnv(process.env.BACKUP_ENABLED) === 'true',
     backupDestinationConfigured: Boolean(cleanEnv(process.env.BACKUP_DESTINATION)),
+    backupRetentionDays:
+      Number.isFinite(parsedRetentionDays) && parsedRetentionDays > 0 ? parsedRetentionDays : 30,
+    backupVersioningEnabled: cleanEnv(process.env.BACKUP_VERSIONING_ENABLED) === 'true',
+    backupMaxAgeHours:
+      Number.isFinite(parsedMaxAgeHours) && parsedMaxAgeHours > 0 ? parsedMaxAgeHours : 24,
+    backupRunnerToken,
+    backupRunnerTokenConfigured: Boolean(backupRunnerToken),
   };
 }
