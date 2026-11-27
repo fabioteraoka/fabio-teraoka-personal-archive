@@ -1,0 +1,75 @@
+import 'dotenv/config';
+
+export interface AppServerConfig {
+  port: number;
+  nodeEnv: string;
+  isProduction: boolean;
+  appUrl: string;
+  databaseUrl: string | null;
+  firebaseProjectId: string | null;
+  firebaseClientConfigured: boolean;
+  adminFirebaseUid: string | null;
+  adminEmail: string | null;
+  devAuthBypass: boolean;
+  storageDriver: string;
+  gcsBucketName: string | null;
+  maxUploadSizeMb: number;
+}
+
+function cleanEnv(value: string | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+declare const __PRODUCTION_BUNDLE__: boolean | undefined;
+
+export function isDevAuthBypassAllowed(): boolean {
+  const isCompiledProductionBundle =
+    typeof __PRODUCTION_BUNDLE__ !== 'undefined' && __PRODUCTION_BUNDLE__ === true;
+  const nodeEnv = cleanEnv(process.env.NODE_ENV);
+  const isDevelopment = !isCompiledProductionBundle && nodeEnv === 'development';
+  const requested = cleanEnv(process.env.DEV_AUTH_BYPASS) === 'true';
+
+  if (requested && !isDevelopment) {
+    console.warn(
+      '[Security] DEV_AUTH_BYPASS=true foi ignorado porque a aplicação está em compilação/ambiente de produção.'
+    );
+    return false;
+  }
+
+  return isDevelopment && requested;
+}
+
+export function getServerConfig(): AppServerConfig {
+  const nodeEnv = cleanEnv(process.env.NODE_ENV) ?? 'production';
+  const isProduction = nodeEnv === 'production' || Boolean(process.env.K_SERVICE);
+
+  const firebaseProjectId =
+    cleanEnv(process.env.FIREBASE_PROJECT_ID) ??
+    cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID);
+
+  const firebaseClientConfigured = Boolean(
+    cleanEnv(process.env.VITE_FIREBASE_API_KEY) &&
+      cleanEnv(process.env.VITE_FIREBASE_AUTH_DOMAIN) &&
+      cleanEnv(process.env.VITE_FIREBASE_PROJECT_ID) &&
+      cleanEnv(process.env.VITE_FIREBASE_APP_ID)
+  );
+
+  const parsedMaxMb = Number.parseInt(process.env.MAX_UPLOAD_SIZE_MB ?? '50', 10);
+
+  return {
+    port: Number.parseInt(process.env.PORT ?? '3000', 10) || 3000,
+    nodeEnv,
+    isProduction,
+    appUrl: cleanEnv(process.env.APP_URL) ?? 'http://localhost:3000',
+    databaseUrl: cleanEnv(process.env.DATABASE_URL),
+    firebaseProjectId,
+    firebaseClientConfigured,
+    adminFirebaseUid: cleanEnv(process.env.ADMIN_FIREBASE_UID),
+    adminEmail: cleanEnv(process.env.ADMIN_EMAIL)?.toLowerCase() ?? null,
+    devAuthBypass: isDevAuthBypassAllowed(),
+    storageDriver: cleanEnv(process.env.STORAGE_DRIVER) ?? 'gcs',
+    gcsBucketName: cleanEnv(process.env.GCS_BUCKET_NAME),
+    maxUploadSizeMb: Number.isFinite(parsedMaxMb) && parsedMaxMb > 0 ? Math.min(parsedMaxMb, 250) : 50,
+  };
+}

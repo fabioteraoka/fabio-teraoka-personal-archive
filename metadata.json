@@ -1,0 +1,6 @@
+{
+  "name": "Fábio Teraoka Personal Archive",
+  "description": "Arquivo pessoal digital privado para preservar, organizar, pesquisar e relacionar conversas de IA, documentos, projetos e conhecimentos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
