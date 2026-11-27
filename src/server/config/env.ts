@@ -6,6 +6,11 @@ export interface AppServerConfig {
   isProduction: boolean;
   appUrl: string;
   databaseUrl: string | null;
+  sqlHost: string | null;
+  sqlUser: string | null;
+  sqlPassword: string | null;
+  sqlDbName: string | null;
+  cloudSqlSocketConfigured: boolean;
   firebaseProjectId: string | null;
   firebaseClientVars: {
     apiKey: boolean;
@@ -81,12 +86,23 @@ export function getServerConfig(): AppServerConfig {
   const parsedMaxAgeHours = Number.parseInt(process.env.BACKUP_MAX_AGE_HOURS ?? '24', 10);
   const backupRunnerToken = cleanEnv(process.env.BACKUP_RUNNER_TOKEN);
 
+  const sqlHost = cleanEnv(process.env.SQL_HOST);
+  const sqlUser = cleanEnv(process.env.SQL_USER);
+  const sqlPassword = cleanEnv(process.env.SQL_PASSWORD);
+  const sqlDbName = cleanEnv(process.env.SQL_DB_NAME);
+  const cloudSqlSocketConfigured = Boolean(sqlHost && sqlUser && sqlPassword && sqlDbName);
+
   return {
     port: Number.parseInt(process.env.PORT ?? '3000', 10) || 3000,
     nodeEnv,
     isProduction,
     appUrl: cleanEnv(process.env.APP_URL) ?? 'http://localhost:3000',
     databaseUrl: cleanEnv(process.env.DATABASE_URL),
+    sqlHost,
+    sqlUser,
+    sqlPassword,
+    sqlDbName,
+    cloudSqlSocketConfigured,
     firebaseProjectId,
     firebaseClientVars,
     firebaseClientConfigured,

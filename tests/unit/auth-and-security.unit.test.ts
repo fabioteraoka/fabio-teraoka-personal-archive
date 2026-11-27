@@ -13,6 +13,7 @@ import {
   isIndependentBackupDestination,
   verifyBackupRunnerToken,
 } from '../../src/server/services/backupService.ts';
+import { resolveDatabasePoolConfig } from '../../src/server/database/pool.ts';
 
 function makeTestConfig(overrides: Partial<AppServerConfig> = {}): AppServerConfig {
   return {
@@ -21,6 +22,11 @@ function makeTestConfig(overrides: Partial<AppServerConfig> = {}): AppServerConf
     isProduction: true,
     appUrl: 'http://localhost:3000',
     databaseUrl: null,
+    sqlHost: null,
+    sqlUser: null,
+    sqlPassword: null,
+    sqlDbName: null,
+    cloudSqlSocketConfigured: false,
     firebaseProjectId: 'test-project',
     firebaseClientVars: { apiKey: true, authDomain: true, projectId: true, appId: true },
     firebaseClientConfigured: true,
@@ -136,4 +142,43 @@ test('[Unitário] Backup helpers: valida token timing-safe e exige destino indep
   assert.equal(isIndependentBackupDestination('gs://primary-archive-bucket/backups', 'primary-archive-bucket'), false);
   assert.equal(isIndependentBackupDestination('gs://primary-archive-bucket', 'primary-archive-bucket'), false);
   assert.equal(isIndependentBackupDestination('gs://dr-archive-bucket/pg', 'primary-archive-bucket'), true);
+});
+
+test('[Unitário] resolveDatabasePoolConfig: suporta Neon SSL, Cloud SQL Auth Proxy via DATABASE_URL e SQL_* sem quebrar ausência de config', () => {
+  const neonCfg = resolveDatabasePoolConfig(
+    makeTestConfig({
+      databaseUrl: 'postgres://user:pass@ep-cool-host.us-east-2.aws.neon.tech/neondb?sslmode=require',
+    }),
+    undefined
+  );
+  assert.equal(neonCfg.connectionString?.includes('neon.tech'), true);
+  assert.deepEqual(neonCfg.ssl, { rejectUnauthorized: true });
+
+  const urlSocketCfg = resolveDatabasePoolConfig(
+    makeTestConfig({
+      databaseUrl: 'postgres://user:pass@localhost/archive?host=/cloudsql/fabio-teraoka-personal-archive:southamerica-east1:archive-pg',
+    }),
+    'require'
+  );
+  assert.equal(urlSocketCfg.ssl, undefined);
+
+  const proxyObjCfg = resolveDatabasePoolConfig(
+    makeTestConfig({
+      sqlHost: '/cloudsql/fabio-teraoka-personal-archive:southamerica-east1:archive-pg',
+      sqlUser: 'archive_app',
+      sqlPassword: 'secret',
+      sqlDbName: 'archive_db',
+      cloudSqlSocketConfigured: true,
+    }),
+    'require'
+  );
+  assert.equal(proxyObjCfg.host, '/cloudsql/fabio-teraoka-personal-archive:southamerica-east1:archive-pg');
+  assert.equal(proxyObjCfg.user, 'archive_app');
+  assert.equal(proxyObjCfg.database, 'archive_db');
+  assert.equal(proxyObjCfg.ssl, undefined);
+
+  assert.throws(
+    () => resolveDatabasePoolConfig(makeTestConfig(), undefined),
+    /DATABASE_NOT_CONFIGURED/
+  );
 });

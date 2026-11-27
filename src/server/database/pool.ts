@@ -1,31 +1,58 @@
-import { Pool, type PoolClient, type QueryResult, type QueryResultRow } from 'pg';
-import { getServerConfig } from '../config/env.ts';
+import { Pool, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
+import { getServerConfig, type AppServerConfig } from '../config/env.ts';
 
 let pool: Pool | null = null;
 
 export function isDatabaseConfigured(): boolean {
-  return Boolean(getServerConfig().databaseUrl);
+  const cfg = getServerConfig();
+  return Boolean(cfg.databaseUrl || cfg.cloudSqlSocketConfigured);
 }
 
-export function getPool(): Pool {
-  if (!pool) {
-    const { databaseUrl } = getServerConfig();
-    if (!databaseUrl) {
-      throw new Error('DATABASE_NOT_CONFIGURED');
-    }
-
+export function resolveDatabasePoolConfig(
+  cfg: Pick<
+    AppServerConfig,
+    'databaseUrl' | 'sqlHost' | 'sqlUser' | 'sqlPassword' | 'sqlDbName' | 'cloudSqlSocketConfigured'
+  > = getServerConfig(),
+  pgSslMode: string | undefined = process.env.PGSSLMODE
+): PoolConfig {
+  if (cfg.databaseUrl) {
+    const isUnixSocket = cfg.databaseUrl.includes('/cloudsql/');
     const requiresSsl =
-      databaseUrl.includes('sslmode=require') ||
-      databaseUrl.includes('neon.tech') ||
-      process.env.PGSSLMODE === 'require';
+      !isUnixSocket &&
+      (cfg.databaseUrl.includes('sslmode=require') ||
+        cfg.databaseUrl.includes('neon.tech') ||
+        pgSslMode === 'require');
 
-    pool = new Pool({
-      connectionString: databaseUrl,
+    return {
+      connectionString: cfg.databaseUrl,
       ssl: requiresSsl ? { rejectUnauthorized: true } : undefined,
       max: 10,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 10000,
-    });
+    };
+  }
+
+  if (cfg.cloudSqlSocketConfigured && cfg.sqlHost && cfg.sqlUser && cfg.sqlPassword && cfg.sqlDbName) {
+    const isUnixSocket = cfg.sqlHost.startsWith('/');
+    return {
+      host: cfg.sqlHost,
+      user: cfg.sqlUser,
+      password: cfg.sqlPassword,
+      database: cfg.sqlDbName,
+      ssl: !isUnixSocket && pgSslMode === 'require' ? { rejectUnauthorized: true } : undefined,
+      max: 10,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+    };
+  }
+
+  throw new Error('DATABASE_NOT_CONFIGURED');
+}
+
+export function getPool(): Pool {
+  if (!pool) {
+    const poolConfig = resolveDatabasePoolConfig();
+    pool = new Pool(poolConfig);
 
     pool.on('error', (err) => {
       console.error('[PostgreSQL] Erro inesperado no pool de conexões:', err.message);

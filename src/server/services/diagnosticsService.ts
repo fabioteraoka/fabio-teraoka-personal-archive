@@ -63,28 +63,62 @@ function formatDateTimePtBr(iso: string): string {
 
 async function diagnosePostgresql(options: RunDiagnosticsOptions): Promise<IntegrationDiagnostic> {
   const config = getServerConfig();
+  const dbConfigured = isDatabaseConfigured();
+  const modeLabel = config.databaseUrl
+    ? config.databaseUrl.includes('/cloudsql/')
+      ? 'Cloud SQL (DATABASE_URL socket)'
+      : 'Neon / PostgreSQL (DATABASE_URL)'
+    : config.cloudSqlSocketConfigured
+      ? 'Cloud SQL Auth Proxy (SQL_HOST)'
+      : 'Não configurado';
+
   const requiredVars = [
     {
       name: 'DATABASE_URL',
       scope: 'server' as const,
       present: Boolean(config.databaseUrl),
-      required: true,
+      required: !config.cloudSqlSocketConfigured,
+    },
+    {
+      name: 'SQL_HOST',
+      scope: 'server' as const,
+      present: Boolean(config.sqlHost),
+      required: false,
+    },
+    {
+      name: 'SQL_DB_NAME',
+      scope: 'server' as const,
+      present: Boolean(config.sqlDbName),
+      required: false,
+    },
+    {
+      name: 'SQL_USER',
+      scope: 'server' as const,
+      present: Boolean(config.sqlUser),
+      required: false,
+    },
+    {
+      name: 'SQL_PASSWORD',
+      scope: 'server' as const,
+      present: Boolean(config.sqlPassword),
+      required: false,
     },
   ];
 
-  if (!config.databaseUrl) {
+  if (!dbConfigured) {
     return {
       id: 'postgresql',
-      name: 'PostgreSQL / Neon',
+      name: 'PostgreSQL (Neon / Cloud SQL)',
       status: 'not_configured',
       testedAt: null,
-      summary: 'Variável DATABASE_URL não configurada no servidor.',
-      blocker: 'Nenhuma string de conexão PostgreSQL/Neon foi definida nas variáveis de ambiente.',
+      summary: 'Nenhuma configuração PostgreSQL (DATABASE_URL ou conjunto SQL_HOST/SQL_USER/SQL_PASSWORD/SQL_DB_NAME) definida no servidor.',
+      blocker: 'Variáveis de conexão com PostgreSQL (Neon ou Cloud SQL) ausentes no ambiente do servidor.',
       nextAction:
-        'Provisionar banco PostgreSQL no Neon com sslmode=require e configurar DATABASE_URL no servidor.',
+        'Definir DATABASE_URL (Neon com sslmode=require) ou configurar Cloud SQL Auth Proxy (SQL_HOST, SQL_USER, SQL_PASSWORD, SQL_DB_NAME).',
       requiredVars,
       metrics: [
         { label: 'Configuração', value: 'Não configurado' },
+        { label: 'Modo de conexão', value: modeLabel },
         { label: 'Conexão', value: 'Desconectado' },
         { label: 'Migrations aplicadas', value: '—' },
         { label: 'Migrations pendentes', value: '—' },
@@ -96,15 +130,16 @@ async function diagnosePostgresql(options: RunDiagnosticsOptions): Promise<Integ
   if (!shouldRunLiveTest(options, 'postgresql')) {
     return {
       id: 'postgresql',
-      name: 'PostgreSQL / Neon',
+      name: 'PostgreSQL (Neon / Cloud SQL)',
       status: 'not_tested',
       testedAt: null,
-      summary: 'DATABASE_URL definida no servidor; conexão ativa e migrations ainda não testadas.',
-      blocker: 'A conexão real com o Neon e o estado das migrations ainda não foram verificados nesta sessão.',
+      summary: `${modeLabel} definido no servidor; conexão ativa e migrations ainda não testadas.`,
+      blocker: 'A conexão real com o PostgreSQL e o estado das migrations ainda não foram verificados nesta sessão.',
       nextAction: 'Executar o teste de conexão para validar latência, acesso e migrations pendentes.',
       requiredVars,
       metrics: [
         { label: 'Configuração', value: 'Configurado' },
+        { label: 'Modo de conexão', value: modeLabel },
         { label: 'Conexão', value: 'Não testada' },
         { label: 'Migrations aplicadas', value: 'Não verificado' },
         { label: 'Migrations pendentes', value: 'Não verificado' },
@@ -124,13 +159,13 @@ async function diagnosePostgresql(options: RunDiagnosticsOptions): Promise<Integ
 
     return {
       id: 'postgresql',
-      name: 'PostgreSQL / Neon',
+      name: 'PostgreSQL (Neon / Cloud SQL)',
       status: 'connected',
       testedAt,
       summary:
         pendingCount > 0
-          ? `Conectado ao PostgreSQL (${latencyMs} ms), porém existem ${pendingCount} migration(s) pendente(s).`
-          : `Conectado ao PostgreSQL (${latencyMs} ms) com todas as migrations aplicadas.`,
+          ? `Conectado via ${modeLabel} (${latencyMs} ms), porém existem ${pendingCount} migration(s) pendente(s).`
+          : `Conectado via ${modeLabel} (${latencyMs} ms) com todas as migrations aplicadas.`,
       blocker:
         pendingCount > 0
           ? `Migrations pendentes de aplicação: ${migrations.pending.join(', ')}.`
@@ -142,6 +177,7 @@ async function diagnosePostgresql(options: RunDiagnosticsOptions): Promise<Integ
       requiredVars,
       metrics: [
         { label: 'Configuração', value: 'Configurado' },
+        { label: 'Modo de conexão', value: modeLabel },
         { label: 'Conexão', value: 'Conectado' },
         { label: 'Latência', value: `${latencyMs} ms` },
         { label: 'Migrations aplicadas', value: String(migrations.applied.length) },
@@ -152,16 +188,17 @@ async function diagnosePostgresql(options: RunDiagnosticsOptions): Promise<Integ
   } catch (err) {
     return {
       id: 'postgresql',
-      name: 'PostgreSQL / Neon',
+      name: 'PostgreSQL (Neon / Cloud SQL)',
       status: 'error',
       testedAt,
-      summary: 'DATABASE_URL presente, mas a conexão real com o PostgreSQL falhou.',
+      summary: `${modeLabel} configurado, mas a conexão real com o PostgreSQL falhou.`,
       blocker: sanitizeDatabaseError(err),
       nextAction:
-        'Verificar se o projeto Neon está ativo, se o SSL está exigido (sslmode=require) e se as credenciais da DATABASE_URL são válidas.',
+        'Verificar se a instância Neon/Cloud SQL está ativa, se o socket/SSL está correto e se as credenciais configuradas são válidas.',
       requiredVars,
       metrics: [
         { label: 'Configuração', value: 'Configurado' },
+        { label: 'Modo de conexão', value: modeLabel },
         { label: 'Conexão', value: 'Erro de conexão' },
         { label: 'Migrations aplicadas', value: '—' },
         { label: 'Migrations pendentes', value: '—' },
