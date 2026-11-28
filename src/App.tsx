@@ -5,6 +5,7 @@ import { ThemeProvider } from './components/ThemeContext';
 import { AppShell, type NavSectionId } from './layouts/AppShell';
 import { PublicShell } from './layouts/PublicShell';
 import { AdminPage } from './pages/AdminPage';
+import { AiIntegrationsPage } from './pages/AiIntegrationsPage';
 import { ArchiveBrowserPage } from './pages/ArchiveBrowserPage';
 import { CategoriesPage } from './pages/CategoriesPage';
 import { ConversationsPage } from './pages/ConversationsPage';
@@ -19,27 +20,68 @@ import { SearchPage } from './pages/SearchPage';
 import { SharesPage } from './pages/SharesPage';
 import { TimelinePage } from './pages/TimelinePage';
 
-function parseInitialRoute(): { mode: 'private' | 'public'; shareToken: string | null } {
+const SECTION_PATH_MAP: Record<NavSectionId, string> = {
+  dashboard: '/',
+  archive: '/arquivo',
+  conversations: '/conversas',
+  documents: '/documentos',
+  projects: '/projetos',
+  knowledge: '/conhecimentos',
+  decisions: '/decisoes',
+  timeline: '/linha-do-tempo',
+  categories: '/categorias',
+  search: '/pesquisa',
+  shares: '/compartilhamentos',
+  ai_integrations: '/integracoes-ia',
+  admin: '/admin',
+};
+
+function resolveSectionFromPath(pathname: string): NavSectionId {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/integracoes-ia' || clean === '/integracoes-ias' || clean === '/admin/integracoes-ia') {
+    return 'ai_integrations';
+  }
+  const match = (Object.entries(SECTION_PATH_MAP) as Array<[NavSectionId, string]>).find(
+    ([, routePath]) => routePath === clean
+  );
+  return match ? match[0] : 'dashboard';
+}
+
+function parseInitialRoute(): {
+  mode: 'private' | 'public';
+  shareToken: string | null;
+  section: NavSectionId;
+} {
   const path = window.location.pathname;
   if (path.startsWith('/compartilhado/')) {
     const token = path.slice('/compartilhado/'.length).split('/')[0] || null;
-    return { mode: 'public', shareToken: token };
+    return { mode: 'public', shareToken: token, section: 'dashboard' };
   }
   if (path === '/publico') {
-    return { mode: 'public', shareToken: null };
+    return { mode: 'public', shareToken: null, section: 'dashboard' };
   }
-  return { mode: 'private', shareToken: null };
+  return {
+    mode: 'private',
+    shareToken: null,
+    section: resolveSectionFromPath(path),
+  };
 }
 
 function AppRouter() {
   const { authUser, isAuthorized, devAuthBypass, loading } = useAuth();
   const [routeState, setRouteState] = useState(parseInitialRoute);
-  const [activeSection, setActiveSection] = useState<NavSectionId>('dashboard');
+  const [activeSection, setActiveSection] = useState<NavSectionId>(
+    () => parseInitialRoute().section
+  );
   const [searchSeed, setSearchSeed] = useState('');
 
   useEffect(() => {
     const onPopState = () => {
-      setRouteState(parseInitialRoute());
+      const next = parseInitialRoute();
+      setRouteState(next);
+      if (next.mode === 'private') {
+        setActiveSection(next.section);
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -48,12 +90,13 @@ function AppRouter() {
   const openPublicArea = (shareToken: string | null = null) => {
     const nextUrl = shareToken ? `/compartilhado/${shareToken}` : '/publico';
     window.history.pushState({}, '', nextUrl);
-    setRouteState({ mode: 'public', shareToken });
+    setRouteState({ mode: 'public', shareToken, section: activeSection });
   };
 
   const openPrivateArea = () => {
-    window.history.pushState({}, '', '/');
-    setRouteState({ mode: 'private', shareToken: null });
+    const targetUrl = SECTION_PATH_MAP[activeSection] ?? '/';
+    window.history.pushState({}, '', targetUrl);
+    setRouteState({ mode: 'private', shareToken: null, section: activeSection });
   };
 
   const handleNavigate = (section: NavSectionId, initialQuery?: string) => {
@@ -61,6 +104,10 @@ function AppRouter() {
       setSearchSeed(initialQuery);
     }
     setActiveSection(section);
+    const targetUrl = SECTION_PATH_MAP[section] ?? '/';
+    if (window.location.pathname !== targetUrl) {
+      window.history.pushState({}, '', targetUrl);
+    }
   };
 
   if (routeState.mode === 'public') {
@@ -109,6 +156,7 @@ function AppRouter() {
       {activeSection === 'categories' && <CategoriesPage />}
       {activeSection === 'search' && <SearchPage initialQuery={searchSeed} />}
       {activeSection === 'shares' && <SharesPage />}
+      {activeSection === 'ai_integrations' && <AiIntegrationsPage />}
       {activeSection === 'admin' && <AdminPage />}
     </AppShell>
   );

@@ -7,6 +7,7 @@ import {
   FolderKanban,
   GitCommitHorizontal,
   Globe,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -35,6 +36,7 @@ export type NavSectionId =
   | 'categories'
   | 'search'
   | 'shares'
+  | 'ai_integrations'
   | 'admin';
 
 export interface NavItem {
@@ -55,6 +57,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'categories', label: 'Categorias', icon: Tags },
   { id: 'search', label: 'Pesquisa', icon: Search },
   { id: 'shares', label: 'Compartilhamentos', icon: Share2 },
+  { id: 'ai_integrations', label: 'Integrações com IAs', icon: KeyRound },
   { id: 'admin', label: 'Administração', icon: ShieldCheck },
 ];
 

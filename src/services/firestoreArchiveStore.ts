@@ -490,6 +490,8 @@ function mapAudit(id: string, d: Record<string, unknown>): AuditLog {
   };
 }
 
+const cachedBridgeKeyLastUsed = new Map<string, string | null>();
+
 function mapAiKey(id: string, d: Record<string, unknown>): AiIntegrationKey {
   return {
     id,
@@ -498,7 +500,7 @@ function mapAiKey(id: string, d: Record<string, unknown>): AiIntegrationKey {
     key_prefix: String(d.keyPrefix ?? ''),
     scopes: Array.isArray(d.scopes) ? (d.scopes as AiIngestionScope[]) : [],
     auto_publish: d.autoPublish === undefined ? true : Boolean(d.autoPublish),
-    last_used_at: null,
+    last_used_at: cachedBridgeKeyLastUsed.get(id) ?? null,
     expires_at: (d.expiresAt as string | null) ?? null,
     revoked_at: (d.revokedAt as string | null) ?? null,
     created_at: toIso(d.createdAt),
@@ -1861,6 +1863,7 @@ export async function handleFirestoreApiRequest<T>(
   }
 
   if (pathname === '/api/admin/ai-keys' && method === 'GET') {
+    await syncFirestoreWithAiBridge().catch(() => undefined);
     const rows = await listOwnerCollection('ai_keys');
     return { items: sortByCreatedDesc(rows.map((r) => mapAiKey(r.id, r.data))) } as T;
   }
@@ -2384,6 +2387,10 @@ export async function syncFirestoreWithAiBridge(): Promise<{
 
     const syncJson = (await syncRes.json()) as {
       syncedAt: string;
+      keyUsage?: Array<{
+        id: string;
+        last_used_at: string | null;
+      }>;
       pendingItems: Array<{
         id: string;
         integration_key_id: string;
@@ -2405,6 +2412,12 @@ export async function syncFirestoreWithAiBridge(): Promise<{
         captured_at: string;
       }>;
     };
+
+    if (Array.isArray(syncJson.keyUsage)) {
+      for (const usage of syncJson.keyUsage) {
+        cachedBridgeKeyLastUsed.set(usage.id, usage.last_used_at ?? null);
+      }
+    }
 
     const acks: Array<{
       id: string;

@@ -5,7 +5,6 @@ import {
   Check,
   CheckCircle2,
   Clock,
-  Copy,
   Cpu,
   Database,
   HardDrive,
@@ -13,7 +12,6 @@ import {
   Minus,
   MinusCircle,
   Play,
-  Plus,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
@@ -23,12 +21,7 @@ import { useAuth } from '../components/AuthContext';
 import { EmptyState, ErrorState, LoadingState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
 import { apiRequest } from '../services/apiClient';
-import { syncFirestoreWithAiBridge } from '../services/firestoreArchiveStore';
 import type {
-  AiIngestionQueueItem,
-  AiIngestionScope,
-  AiIntegrationKey,
-  AiSourceApp,
   AuditLog,
   BackupOverview,
   DiagnosticStatus,
@@ -36,6 +29,7 @@ import type {
   IntegrationDiagnostic,
 } from '../types/archive';
 import { formatBytes, formatDateTimeBR, shortHash } from '../utilities/formatters';
+import { AiIntegrationsPanel } from './AiIntegrationsPage';
 
 type AdminTab = 'diagnostics' | 'ai_ingestion' | 'backup' | 'audit';
 
@@ -83,39 +77,6 @@ const SERVICE_ICONS: Record<IntegrationDiagnostic['id'], typeof Database> = {
   backup: Archive,
 };
 
-const AI_APP_LABELS: Record<AiSourceApp, string> = {
-  chatgpt: 'ChatGPT',
-  gemini: 'Gemini',
-  grok: 'Grok',
-  claude: 'Claude',
-  custom: 'Integração personalizada',
-};
-
-const ALL_SCOPES: Array<{ id: AiIngestionScope; label: string }> = [
-  { id: 'ingest:conversation', label: 'Conversas e resumos (ingest:conversation)' },
-  { id: 'ingest:knowledge', label: 'Conhecimentos (ingest:knowledge)' },
-  { id: 'ingest:decision', label: 'Decisões (ingest:decision)' },
-  { id: 'ingest:document', label: 'Documentos (ingest:document)' },
-  { id: 'update:records', label: 'Atualizar registros existentes (update:records)' },
-  { id: 'read:authorized', label: 'Consultar contexto e registros autorizados (read:authorized)' },
-];
-
-const DEFAULT_AI_SCOPES: AiIngestionScope[] = [
-  'ingest:conversation',
-  'ingest:knowledge',
-  'ingest:decision',
-  'ingest:document',
-  'update:records',
-  'read:authorized',
-];
-
-const TARGET_KIND_LABELS: Record<string, string> = {
-  conversation: 'Conversa',
-  knowledge_note: 'Conhecimento',
-  decision: 'Decisão',
-  document: 'Documento',
-};
-
 export function AdminPage() {
   const { systemStatus, devAuthBypass, refreshStatus, loginWithGoogle } = useAuth();
   const [activeTab, setActiveTab] = useState<AdminTab>('diagnostics');
@@ -127,22 +88,6 @@ export function AdminPage() {
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
   const [testingAll, setTestingAll] = useState(false);
   const [testingTarget, setTestingTarget] = useState<IntegrationDiagnostic['id'] | null>(null);
-
-  // API de ingestão de IAs
-  const [aiKeys, setAiKeys] = useState<AiIntegrationKey[]>([]);
-  const [aiQueue, setAiQueue] = useState<AiIngestionQueueItem[]>([]);
-  const [loadingAi, setLoadingAi] = useState(false);
-  const [aiError, setAiError] = useState<string | null>(null);
-  const [keyModalOpen, setKeyModalOpen] = useState(false);
-  const [newKeyName, setNewKeyName] = useState('');
-  const [newKeyApp, setNewKeyApp] = useState<AiSourceApp>('chatgpt');
-  const [newKeyScopes, setNewKeyScopes] = useState<AiIngestionScope[]>(DEFAULT_AI_SCOPES);
-  const [newKeyAutoPublish, setNewKeyAutoPublish] = useState(true);
-  const [newKeyExpiryDays, setNewKeyExpiryDays] = useState('90');
-  const [creatingKey, setCreatingKey] = useState(false);
-  const [createdPlaintextKey, setCreatedPlaintextKey] = useState<string | null>(null);
-  const [syncingBridge, setSyncingBridge] = useState(false);
-  const [copiedOpenApi, setCopiedOpenApi] = useState(false);
 
   // Backup e restauração
   const [backupOverview, setBackupOverview] = useState<BackupOverview | null>(null);
@@ -176,26 +121,6 @@ export function AdminPage() {
       setLoadingDiagnostics(false);
     }
   }, []);
-
-  const loadAiIngestion = useCallback(async () => {
-    if (!systemStatus?.database.connected || devAuthBypass) return;
-    setLoadingAi(true);
-    setAiError(null);
-    try {
-      const [keysRes, queueRes] = await Promise.all([
-        apiRequest<{ items: AiIntegrationKey[] }>('/api/admin/ai-keys'),
-        apiRequest<{ items: AiIngestionQueueItem[] }>('/api/admin/ai-ingestion'),
-      ]);
-      setAiKeys(keysRes.items);
-      setAiQueue(queueRes.items);
-    } catch (err) {
-      setAiError(
-        err instanceof Error ? err.message : 'Erro ao consultar chaves e fila de ingestão.'
-      );
-    } finally {
-      setLoadingAi(false);
-    }
-  }, [systemStatus?.database.connected, devAuthBypass]);
 
   const loadBackupOverview = useCallback(async () => {
     if (!systemStatus?.database.connected && !devAuthBypass) return;
@@ -232,16 +157,14 @@ export function AdminPage() {
   }, [loadDiagnostics]);
 
   useEffect(() => {
-    void loadAiIngestion();
     void loadBackupOverview();
     void loadLogs();
-  }, [loadAiIngestion, loadBackupOverview, loadLogs]);
+  }, [loadBackupOverview, loadLogs]);
 
   const handleRefreshAll = async () => {
     await Promise.all([
       refreshStatus(),
       loadDiagnostics(),
-      loadAiIngestion(),
       loadBackupOverview(),
       loadLogs(),
     ]);
@@ -308,96 +231,6 @@ export function AdminPage() {
       setLogsError(err instanceof Error ? err.message : 'Erro ao executar migrations.');
     } finally {
       setRunningMigrations(false);
-    }
-  };
-
-  const handleCreateKey = async (e: FormEvent) => {
-    e.preventDefault();
-    if (newKeyName.trim().length < 2 || newKeyScopes.length === 0) return;
-    setCreatingKey(true);
-    setAiError(null);
-    try {
-      const res = await apiRequest<{ credential: AiIntegrationKey; plaintextKey: string }>(
-        '/api/admin/ai-keys',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            name: newKeyName.trim(),
-            source_app: newKeyApp,
-            scopes: newKeyScopes,
-            auto_publish: newKeyAutoPublish,
-            expires_in_days: newKeyExpiryDays ? Number.parseInt(newKeyExpiryDays, 10) : null,
-          }),
-        }
-      );
-      setCreatedPlaintextKey(res.plaintextKey);
-      setNewKeyName('');
-      await Promise.all([loadAiIngestion(), loadDiagnostics()]);
-    } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Erro ao criar chave de integração.');
-    } finally {
-      setCreatingKey(false);
-    }
-  };
-
-  const handleSyncBridge = async () => {
-    setSyncingBridge(true);
-    setAiError(null);
-    setFeedback(null);
-    try {
-      const res = await syncFirestoreWithAiBridge();
-      setFeedback(
-        res.importedCount > 0
-          ? `Sincronização concluída: ${res.importedCount} registro(s) sincronizado(s) com o Firestore.`
-          : 'Sincronização concluída: nenhum registro pendente na ponte de ingestão.'
-      );
-      await Promise.all([loadAiIngestion(), loadDiagnostics()]);
-    } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Erro ao sincronizar ponte de ingestão.');
-    } finally {
-      setSyncingBridge(false);
-    }
-  };
-
-  const openApiUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/api/integrations/ai/openapi.json`
-      : '/api/integrations/ai/openapi.json';
-
-  const handleCopyOpenApi = async () => {
-    try {
-      await navigator.clipboard.writeText(openApiUrl);
-      setCopiedOpenApi(true);
-      setTimeout(() => setCopiedOpenApi(false), 2000);
-    } catch {
-      setFeedback(`URL OpenAPI: ${openApiUrl}`);
-    }
-  };
-
-  const handleRevokeKey = async (id: string) => {
-    try {
-      await apiRequest(`/api/admin/ai-keys/${id}/revoke`, { method: 'POST' });
-      setFeedback('Credencial de integração revogada imediatamente.');
-      await Promise.all([loadAiIngestion(), loadDiagnostics()]);
-    } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Erro ao revogar credencial.');
-    }
-  };
-
-  const handleReviewQueueItem = async (id: string, decision: 'approve' | 'reject') => {
-    try {
-      await apiRequest(`/api/admin/ai-ingestion/${id}/${decision}`, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      setFeedback(
-        decision === 'approve'
-          ? 'Registro aprovado e promovido ao arquivo privado com origem ai_generated preservada.'
-          : 'Registro rejeitado na fila de revisão.'
-      );
-      await Promise.all([loadAiIngestion(), loadDiagnostics(), loadLogs()]);
-    } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Erro ao revisar item da fila.');
     }
   };
 
@@ -494,7 +327,7 @@ export function AdminPage() {
         {(
           [
             { id: 'diagnostics', label: 'Diagnóstico das integrações' },
-            { id: 'ai_ingestion', label: 'API de ingestão de IAs' },
+            { id: 'ai_ingestion', label: 'Integrações com IAs' },
             { id: 'backup', label: 'Backup e restauração' },
             { id: 'audit', label: 'Migrations e auditoria' },
           ] as Array<{ id: AdminTab; label: string }>
@@ -718,281 +551,15 @@ export function AdminPage() {
         </div>
       )}
 
-      {/* ABA 2: API DE INGESTÃO DE OUTRAS IAs */}
+      {/* ABA 2: INTEGRAÇÕES COM IAS */}
       {activeTab === 'ai_ingestion' && (
-        <div className="space-y-6">
-          <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#0F1623] sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                API Autenticada para ChatGPT e Outras IAs
-              </h3>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Credenciais individuais revogáveis com escopos granulares e deduplicação por{' '}
-                <code className="font-mono">external_id</code> /{' '}
-                <code className="font-mono">SHA-256</code>. Registros externos recebem sempre origem{' '}
-                <code className="font-mono">ai_generated</code> e nunca acessam itens marcados como restritos.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {isFirestoreMode && (
-                <button
-                  type="button"
-                  disabled={devAuthBypass || !systemStatus?.database.connected || syncingBridge}
-                  onClick={() => void handleSyncBridge()}
-                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${syncingBridge ? 'animate-spin' : ''}`} />
-                  <span>{syncingBridge ? 'Sincronizando...' : 'Sincronizar com API de IAs'}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={devAuthBypass || !systemStatus?.database.connected}
-                onClick={() => {
-                  setCreatedPlaintextKey(null);
-                  setNewKeyScopes(DEFAULT_AI_SCOPES);
-                  setNewKeyAutoPublish(true);
-                  setKeyModalOpen(true);
-                }}
-                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Nova credencial</span>
-              </button>
-            </div>
-          </div>
-
-          <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#0F1623]">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Como conectar o ChatGPT (GPT Action) e outras IAs
-                </h4>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Importe o esquema OpenAPI abaixo nas Actions do seu ChatGPT personalizado e informe a credencial{' '}
-                  <code className="font-mono">ftia_...</code> como autenticação Bearer.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleCopyOpenApi()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-              >
-                {copiedOpenApi ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                <span>{copiedOpenApi ? 'URL OpenAPI copiada' : 'Copiar URL OpenAPI'}</span>
-              </button>
-            </div>
-
-            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-800 break-all dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-200">
-              {openApiUrl}
-            </div>
-
-            <div className="mt-4 grid gap-3 text-xs text-slate-600 dark:text-slate-300 sm:grid-cols-2">
-              <div className="space-y-1">
-                <p className="font-medium text-slate-800 dark:text-slate-200">
-                  Leitura de contexto autorizado
-                </p>
-                <p>
-                  <code className="font-mono">GET /api/integrations/ai/context</code> — lista categorias e projetos disponíveis.
-                </p>
-                <p>
-                  <code className="font-mono">GET /api/integrations/ai/records</code> — consulta conversas, conhecimentos, decisões e documentos não restritos.
-                </p>
-              </div>
-              <div className="space-y-1">
-                <p className="font-medium text-slate-800 dark:text-slate-200">
-                  Escrita e atualização sem duplicidade
-                </p>
-                <p>
-                  <code className="font-mono">POST /api/integrations/ai/ingest</code> — cria ou atualiza (<code className="font-mono">operation: upsert</code>) registros ligados a categorias e projetos.
-                </p>
-                <p>
-                  <code className="font-mono">PATCH /api/integrations/ai/records/&#123;externalId&#125;</code> — atualiza registro existente mantendo rastreabilidade.
-                </p>
-              </div>
-            </div>
-          </section>
-
-          {devAuthBypass ? (
-            <EmptyState
-              title="Credenciais e fila protegidas no modo de desenvolvimento"
-              description="Autentique-se via Firebase Google para emitir chaves individuais revogáveis e revisar conteúdos enviados por outras IAs."
-              action={
-                <button
-                  type="button"
-                  onClick={() => void loginWithGoogle()}
-                  className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700"
-                >
-                  Entrar com Google
-                </button>
-              }
-            />
-          ) : !systemStatus?.database.connected ? (
-            <EmptyState
-              title="Banco de dados necessário para API de ingestão"
-              description="Conecte o banco de dados para armazenar chaves hashed (SHA-256) e a fila de aprovação."
-            />
-          ) : loadingAi ? (
-            <LoadingState label="Carregando credenciais e fila de revisão..." />
-          ) : aiError ? (
-            <ErrorState message={aiError} onRetry={() => void loadAiIngestion()} />
-          ) : (
-            <div className="space-y-6">
-              {/* Credenciais individuais */}
-              <section className="space-y-3">
-                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Credenciais Individuais Emitidas ({aiKeys.length})
-                </h4>
-                {aiKeys.length === 0 ? (
-                  <EmptyState
-                    title="Nenhuma credencial emitida"
-                    description="Crie uma chave individual para autenticar integrações com ChatGPT, Gemini, Grok ou Claude."
-                  />
-                ) : (
-                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#0F1623]">
-                    <table className="w-full text-left text-sm">
-                      <thead className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
-                        <tr>
-                          <th className="px-4 py-3">Identificação</th>
-                          <th className="px-4 py-3">Origem</th>
-                          <th className="px-4 py-3">Prefixo e escopos</th>
-                          <th className="px-4 py-3">Situação</th>
-                          <th className="px-4 py-3 text-right">Ação</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                        {aiKeys.map((k) => (
-                          <tr key={k.id}>
-                            <td className="px-4 py-3 text-xs font-medium text-slate-900 dark:text-slate-100">
-                              {k.name}
-                            </td>
-                            <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
-                              {AI_APP_LABELS[k.source_app]}
-                            </td>
-                            <td className="px-4 py-3 text-xs text-slate-500">
-                              <span className="font-mono text-slate-700 dark:text-slate-300">
-                                {k.key_prefix}…
-                              </span>
-                              {' · '}
-                              <span>{k.scopes.join(', ')}</span>
-                              {k.auto_publish !== undefined && (
-                                <span className="ml-2 text-[11px] text-slate-400">
-                                  ({k.auto_publish ? 'publicação automática' : 'revisão manual'})
-                                </span>
-                              )}
-                            </td>
-                            <td className="px-4 py-3 text-xs">
-                              {k.revoked_at ? (
-                                <span className="text-rose-600 dark:text-rose-400">
-                                  Revogada em {formatDateTimeBR(k.revoked_at)}
-                                </span>
-                              ) : (
-                                <span className="text-emerald-700 dark:text-emerald-400">Ativa</span>
-                              )}
-                            </td>
-                            <td className="px-4 py-3 text-right">
-                              {!k.revoked_at && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleRevokeKey(k.id)}
-                                  className="text-xs font-medium text-rose-600 hover:underline dark:text-rose-400"
-                                >
-                                  Revogar
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </section>
-
-              {/* Fila de quarentena para revisão */}
-              <section className="space-y-3">
-                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Fila de Entrada para Aprovação ({aiQueue.length})
-                </h4>
-                {aiQueue.length === 0 ? (
-                  <EmptyState
-                    title="Nenhum item recebido na fila"
-                    description="Itens enviados via POST /api/integrations/ai/ingest aparecerão aqui aguardando validação do proprietário."
-                  />
-                ) : (
-                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#0F1623]">
-                    <table className="w-full text-left text-sm">
-                      <thead className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
-                        <tr>
-                          <th className="px-4 py-3">Título e origem</th>
-                          <th className="px-4 py-3">Destino / ID externo</th>
-                          <th className="px-4 py-3">Capturado em</th>
-                          <th className="px-4 py-3">Revisão</th>
-                          <th className="px-4 py-3 text-right">Decisão</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                        {aiQueue.map((item) => (
-                          <tr key={item.id}>
-                            <td className="px-4 py-3">
-                              <p className="text-xs font-medium text-slate-900 dark:text-slate-100">
-                                {item.title}
-                              </p>
-                              <p className="text-[11px] text-slate-500">
-                                {AI_APP_LABELS[item.source_app]} · {item.origin_type}
-                              </p>
-                            </td>
-                            <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
-                              <span>{TARGET_KIND_LABELS[item.target_kind] ?? item.target_kind}</span>
-                              {' · '}
-                              <code className="font-mono text-[11px]">{item.external_id}</code>
-                            </td>
-                            <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500">
-                              {formatDateTimeBR(item.captured_at)}
-                            </td>
-                            <td className="px-4 py-3 text-xs">
-                              {item.review_status === 'pending_review'
-                                ? 'Pendente de aprovação'
-                                : item.review_status === 'approved'
-                                  ? 'Aprovado'
-                                  : 'Rejeitado'}
-                            </td>
-                            <td className="px-4 py-3 text-right">
-                              {item.review_status === 'pending_review' ? (
-                                <div className="inline-flex items-center gap-3">
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleReviewQueueItem(item.id, 'approve')}
-                                    className="text-xs font-medium text-emerald-700 hover:underline dark:text-emerald-400"
-                                  >
-                                    Aprovar
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleReviewQueueItem(item.id, 'reject')}
-                                    className="text-xs font-medium text-rose-600 hover:underline dark:text-rose-400"
-                                  >
-                                    Rejeitar
-                                  </button>
-                                </div>
-                              ) : (
-                                <span className="font-mono text-[11px] text-slate-400">
-                                  {item.promoted_resource_id
-                                    ? `${TARGET_KIND_LABELS[item.promoted_resource_type ?? ''] ?? item.promoted_resource_type ?? 'Item'} · ${shortHash(item.promoted_resource_id)}`
-                                    : 'Encerrado'}
-                                </span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </section>
-            </div>
-          )}
-        </div>
+        <AiIntegrationsPanel
+          embedded
+          onChanged={() => {
+            void loadDiagnostics();
+            void loadLogs();
+          }}
+        />
       )}
 
       {/* ABA 3: BACKUP E RESTAURAÇÃO */}
@@ -1398,138 +965,7 @@ export function AdminPage() {
         </div>
       )}
 
-      {/* Modal Criar Credencial de Ingestão de IA */}
-      <Modal
-        open={keyModalOpen}
-        onClose={() => setKeyModalOpen(false)}
-        title="Gerar credencial individual para outra IA"
-        description="A chave secreta será exibida apenas uma vez após a criação; o servidor armazena somente o hash SHA-256."
-      >
-        {createdPlaintextKey ? (
-          <div className="space-y-4">
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
-              Copie e guarde esta chave agora. Por segurança, ela não poderá ser visualizada novamente.
-            </div>
-            <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100">
-              {createdPlaintextKey}
-            </pre>
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => {
-                  setCreatedPlaintextKey(null);
-                  setKeyModalOpen(false);
-                }}
-                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white dark:bg-slate-100 dark:text-slate-900"
-              >
-                Concluir
-              </button>
-            </div>
-          </div>
-        ) : (
-          <form onSubmit={handleCreateKey} className="space-y-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Nome identificador *
-              </label>
-              <input
-                type="text"
-                required
-                value={newKeyName}
-                onChange={(e) => setNewKeyName(e.target.value)}
-                placeholder="Ex.: Exportador ChatGPT Desktop"
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
-              />
-            </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Aplicação de origem *
-                </label>
-                <select
-                  value={newKeyApp}
-                  onChange={(e) => setNewKeyApp(e.target.value as AiSourceApp)}
-                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
-                >
-                  {Object.entries(AI_APP_LABELS).map(([val, label]) => (
-                    <option key={val} value={val}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Expiração (dias)
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={365}
-                  value={newKeyExpiryDays}
-                  onChange={(e) => setNewKeyExpiryDays(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
-                />
-              </div>
-            </div>
-
-            <div>
-              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Escopos permitidos *
-              </span>
-              <div className="mt-2 space-y-1.5">
-                {ALL_SCOPES.map((s) => (
-                  <label key={s.id} className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
-                    <input
-                      type="checkbox"
-                      checked={newKeyScopes.includes(s.id)}
-                      onChange={(e) => {
-                        setNewKeyScopes((prev) =>
-                          e.target.checked ? [...prev, s.id] : prev.filter((item) => item !== s.id)
-                        );
-                      }}
-                    />
-                    <span>{s.label}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-900/50">
-              <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={newKeyAutoPublish}
-                  onChange={(e) => setNewKeyAutoPublish(e.target.checked)}
-                  className="mt-0.5"
-                />
-                <span>
-                  Publicar automaticamente no arquivo (selado como{' '}
-                  <code className="font-mono">ai_generated</code> e validação pendente). Se desmarcado, os envios ficam em quarentena para aprovação manual.
-                </span>
-              </label>
-            </div>
-
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setKeyModalOpen(false)}
-                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-300"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={creatingKey || newKeyScopes.length === 0}
-                className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                {creatingKey ? 'Gerando...' : 'Gerar chave'}
-              </button>
-            </div>
-          </form>
-        )}
-      </Modal>
 
       {/* Modal Registrar Teste de Restauração Isolada */}
       <Modal
