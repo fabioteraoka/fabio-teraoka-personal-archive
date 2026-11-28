@@ -36,6 +36,9 @@ function resolveRequestBaseUrl(req: Request): string {
 
 // Especificação OpenAPI 3.1 para conectar ChatGPT Custom GPT Actions e outras IAs
 integrationRoutes.get('/ai/openapi.json', (req, res) => {
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cache-Control', 'public, max-age=300');
   res.json(buildAiIntegrationOpenApiSpec(resolveRequestBaseUrl(req)));
 });
 

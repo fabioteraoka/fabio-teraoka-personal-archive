@@ -783,6 +783,9 @@ export class FirestoreAiBridgeStore {
         item: BridgeQueueItem;
       }
     | { ok: false; statusCode: number; error: string; message: string } {
+    const auth = this.authenticateKey(params.authHeader, []);
+    if (!auth.ok) return auth;
+
     const parsed = BridgeIngestInputSchema.safeParse(params.rawBody);
     if (!parsed.success) {
       return {
@@ -839,6 +842,15 @@ export class FirestoreAiBridgeStore {
       };
     }
 
+    if (payload.source_app && auth.key.source_app !== payload.source_app) {
+      return {
+        ok: false,
+        statusCode: 403,
+        error: 'SOURCE_APP_MISMATCH',
+        message: `Esta credencial está vinculada à origem "${auth.key.source_app}" e não pode operar como "${payload.source_app}".`,
+      };
+    }
+
     const state = this.loadState();
     const targetScope = REQUIRED_SCOPE_BY_TARGET[payload.target_kind];
     const existingByExternal = state.queue.find(
@@ -854,8 +866,16 @@ export class FirestoreAiBridgeStore {
           ? ['update:records']
           : [targetScope];
 
-    const auth = this.authenticateKey(params.authHeader, requiredScopes, payload.source_app);
-    if (!auth.ok) return auth;
+    for (const scope of requiredScopes) {
+      if (!auth.key.scopes.includes(scope)) {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: 'INSUFFICIENT_SCOPE',
+          message: `A credencial não possui o escopo necessário (${scope}).`,
+        };
+      }
+    }
 
     const sourceApp = payload.source_app ?? auth.key.source_app;
     const normalizedIdempotency = params.idempotencyKey?.trim() || null;
@@ -1269,7 +1289,7 @@ export function buildAiIntegrationOpenApiSpec(baseUrl: string): Record<string, u
       '/api/integrations/ai/records/{externalId}': {
         patch: {
           operationId: 'updateArchiveRecord',
-          summary: 'Atualizar registro existente por external_id',
+          summary: 'Atualizar parcialmente registro existente por external_id',
           description: 'Atualiza campos de um registro já enviado por esta integração. Exige escopo update:records.',
           parameters: [
             { name: 'externalId', in: 'path', required: true, schema: { type: 'string' } },
@@ -1282,13 +1302,62 @@ export function buildAiIntegrationOpenApiSpec(baseUrl: string): Record<string, u
                   type: 'object',
                   properties: {
                     title: { type: 'string' },
+                    description: { type: 'string' },
                     summary: { type: 'string' },
                     content: { type: 'string' },
+                    interpretation: { type: 'string' },
+                    confirmed_fact: { type: 'string' },
                     decision_made: { type: 'string' },
                     context: { type: 'string' },
                     rationale: { type: 'string' },
+                    decided_at: { type: 'string' },
+                    document_type: { type: 'string' },
+                    document_date: { type: 'string' },
+                    category_id: { type: 'string' },
                     category_code: { type: 'string' },
                     category_name: { type: 'string' },
+                    project_id: { type: 'string' },
+                    project_title: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': { description: 'Registro atualizado.' },
+            '404': { description: 'Registro não encontrado.' },
+          },
+        },
+        put: {
+          operationId: 'replaceArchiveRecord',
+          summary: 'Atualizar registro existente por external_id via PUT',
+          description: 'Atualiza campos de um registro já enviado por esta integração. Exige escopo update:records.',
+          parameters: [
+            { name: 'externalId', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    description: { type: 'string' },
+                    summary: { type: 'string' },
+                    content: { type: 'string' },
+                    interpretation: { type: 'string' },
+                    confirmed_fact: { type: 'string' },
+                    decision_made: { type: 'string' },
+                    context: { type: 'string' },
+                    rationale: { type: 'string' },
+                    decided_at: { type: 'string' },
+                    document_type: { type: 'string' },
+                    document_date: { type: 'string' },
+                    category_id: { type: 'string' },
+                    category_code: { type: 'string' },
+                    category_name: { type: 'string' },
+                    project_id: { type: 'string' },
                     project_title: { type: 'string' },
                   },
                 },
