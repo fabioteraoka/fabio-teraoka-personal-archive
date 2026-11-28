@@ -288,14 +288,15 @@ service cloud.firestore {
 
     function isValidAiKey(data) {
       return data.keys().hasAll(['ownerUid', 'name', 'sourceApp', 'keyPrefix', 'keyHash', 'scopes', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerUid', 'name', 'sourceApp', 'keyPrefix', 'keyHash', 'scopes', 'revokedAt', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'name', 'sourceApp', 'keyPrefix', 'keyHash', 'scopes', 'autoPublish', 'revokedAt', 'expiresAt', 'createdAt', 'updatedAt'])
         && data.ownerUid == request.auth.uid
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
         && data.sourceApp in ['chatgpt', 'gemini', 'grok', 'claude', 'custom']
         && data.keyPrefix is string && data.keyPrefix.size() >= 4 && data.keyPrefix.size() <= 32
         && data.keyHash is string && data.keyHash.size() == 64 && data.keyHash.matches('^[a-f0-9]{64}$')
-        && data.scopes is list && data.scopes.size() >= 1 && data.scopes.size() <= 3 && data.scopes[0] is string
-        && data.scopes.hasOnly(['ingest:conversation', 'ingest:knowledge', 'ingest:document'])
+        && data.scopes is list && data.scopes.size() >= 1 && data.scopes.size() <= 6 && data.scopes[0] is string
+        && data.scopes.hasOnly(['ingest:conversation', 'ingest:knowledge', 'ingest:decision', 'ingest:document', 'update:records', 'read:authorized'])
+        && (!('autoPublish' in data) || data.autoPublish == null || data.autoPublish is bool)
         && isOptionalString(data, 'revokedAt', 40)
         && isOptionalString(data, 'expiresAt', 40)
         && data.createdAt is timestamp
@@ -310,7 +311,7 @@ service cloud.firestore {
         && data.sourceApp in ['chatgpt', 'gemini', 'grok', 'claude', 'custom']
         && data.externalId is string && data.externalId.size() >= 1 && data.externalId.size() <= 160
         && isOptionalString(data, 'idempotencyKey', 160)
-        && data.targetKind in ['conversation', 'knowledge_note', 'document']
+        && data.targetKind in ['conversation', 'knowledge_note', 'decision', 'document']
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
         && isOptionalString(data, 'rawContentText', 200000)
         && data.payloadSha256 is string && data.payloadSha256.size() == 64 && data.payloadSha256.matches('^[a-f0-9]{64}$')
@@ -446,7 +447,7 @@ service cloud.firestore {
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'documentType', 'summary', 'validationStatus', 'privacyLevel', 'documentDate', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'documentType', 'originalContent', 'fileSizeBytes', 'sha256Hash', 'summary', 'validationStatus', 'privacyLevel', 'documentDate', 'updatedAt']);
       allow delete: if isValidId(documentId) && isAdmin() && existing().ownerUid == request.auth.uid;
     }
 
@@ -463,7 +464,7 @@ service cloud.firestore {
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'summary', 'validationStatus', 'privacyLevel', 'messageCount', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'aiProvider', 'title', 'description', 'summary', 'validationStatus', 'privacyLevel', 'conversationStartedAt', 'messageCount', 'updatedAt']);
       allow delete: if isValidId(conversationId) && isAdmin() && existing().ownerUid == request.auth.uid;
 
       match /messages/{messageId} {
@@ -590,19 +591,17 @@ service cloud.firestore {
       allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
       allow create: if isValidId(itemId) && isAdmin()
         && isValidAiQueueItem(incoming())
-        && incoming().reviewStatus == 'pending_review'
+        && incoming().reviewStatus in ['pending_review', 'approved']
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(itemId) && isAdmin()
         && isValidAiQueueItem(incoming())
         && existing().ownerUid == request.auth.uid
-        && existing().reviewStatus == 'pending_review'
-        && incoming().reviewStatus in ['approved', 'rejected']
+        && incoming().reviewStatus in ['pending_review', 'approved', 'rejected']
         && incoming().ownerUid == existing().ownerUid
-        && incoming().payloadSha256 == existing().payloadSha256
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['reviewStatus', 'promotedResourceType', 'promotedResourceId', 'reviewNotes', 'reviewedAt', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'rawContentText', 'payloadSha256', 'reviewStatus', 'promotedResourceType', 'promotedResourceId', 'reviewNotes', 'reviewedAt', 'updatedAt']);
       allow delete: if false;
     }
 

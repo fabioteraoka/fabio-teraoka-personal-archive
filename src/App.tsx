@@ -32,7 +32,7 @@ function parseInitialRoute(): { mode: 'private' | 'public'; shareToken: string |
 }
 
 function AppRouter() {
-  const { isAuthorized, devAuthBypass, loading } = useAuth();
+  const { authUser, isAuthorized, devAuthBypass, loading } = useAuth();
   const [routeState, setRouteState] = useState(parseInitialRoute);
   const [activeSection, setActiveSection] = useState<NavSectionId>('dashboard');
   const [searchSeed, setSearchSeed] = useState('');
@@ -93,6 +93,7 @@ function AppRouter() {
 
   return (
     <AppShell
+      key={authUser?.firebaseUid ?? 'guest'}
       activeSection={activeSection}
       onSelectSection={(sec) => handleNavigate(sec)}
       onOpenPublicArea={() => openPublicArea(null)}

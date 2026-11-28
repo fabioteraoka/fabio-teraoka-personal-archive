@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { MessageSquarePlus, Plus, Trash2 } from 'lucide-react';
+import { MessageSquarePlus, Pencil, Plus, Trash2 } from 'lucide-react';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
 import { apiRequest } from '../services/apiClient';
@@ -41,6 +42,18 @@ export function ConversationsPage() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  // Edit & delete state
+  const [editingConv, setEditingConv] = useState<Conversation | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editProvider, setEditProvider] = useState('chatgpt');
+  const [editCategoryId, setEditCategoryId] = useState('');
+  const [editProjectId, setEditProjectId] = useState('');
+  const [editSummary, setEditSummary] = useState('');
+  const [editValidation, setEditValidation] = useState<ValidationStatus>('pending');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -160,6 +173,65 @@ export function ConversationsPage() {
     }
   };
 
+  const openEdit = (conv: Conversation) => {
+    setEditingConv(conv);
+    setEditTitle(conv.title);
+    setEditProvider(conv.ai_provider);
+    setEditCategoryId(conv.category_id ?? '');
+    setEditProjectId(conv.project_id ?? '');
+    setEditSummary(conv.summary ?? '');
+    setEditValidation(conv.validation_status);
+  };
+
+  const handleEditSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingConv || editTitle.trim().length < 2) return;
+    setSavingEdit(true);
+    try {
+      await apiRequest(`/api/conversations/${editingConv.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          title: editTitle.trim(),
+          ai_provider: editProvider,
+          category_id: editCategoryId || null,
+          project_id: editProjectId || null,
+          summary: editSummary.trim() || null,
+          validation_status: editValidation,
+        }),
+      });
+      if (detailConv?.id === editingConv.id) {
+        setDetailConv(null);
+      }
+      setEditingConv(null);
+      setFeedback('Conversa atualizada.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao atualizar conversa.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await apiRequest(`/api/conversations/${deleteTarget.id}`, {
+        method: 'DELETE',
+      });
+      if (detailConv?.id === deleteTarget.id) {
+        setDetailConv(null);
+      }
+      setFeedback(`Conversa "${deleteTarget.title}" excluída.`);
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao excluir conversa.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -208,13 +280,15 @@ export function ConversationsPage() {
       ) : (
         <div className="divide-y divide-slate-200 overflow-hidden rounded-xl border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-[#0F1623]">
           {conversations.map((conv) => (
-            <button
+            <div
               key={conv.id}
-              type="button"
-              onClick={() => void openDetail(conv.id)}
-              className="flex w-full flex-col gap-2 px-5 py-4 text-left transition-colors hover:bg-slate-50 sm:flex-row sm:items-center sm:justify-between dark:hover:bg-slate-800/40"
+              className="flex flex-col gap-3 px-5 py-4 transition-colors hover:bg-slate-50 sm:flex-row sm:items-center sm:justify-between dark:hover:bg-slate-800/40"
             >
-              <div className="min-w-0">
+              <button
+                type="button"
+                onClick={() => void openDetail(conv.id)}
+                className="min-w-0 flex-1 text-left"
+              >
                 <p className="truncate font-medium text-slate-900 dark:text-slate-100">
                   {conv.title}
                 </p>
@@ -235,13 +309,31 @@ export function ConversationsPage() {
                     </>
                   )}
                 </div>
-              </div>
+              </button>
               <div className="flex shrink-0 items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
                 <span>{VALIDATION_LABELS[conv.validation_status]}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums">{formatDateTimeBR(conv.created_at)}</span>
+                <div className="flex items-center gap-1 pl-1">
+                  <button
+                    type="button"
+                    onClick={() => openEdit(conv)}
+                    aria-label={`Editar conversa ${conv.title}`}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  >
+                    <Pencil className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(conv)}
+                    aria-label={`Excluir conversa ${conv.title}`}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-400"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
-            </button>
+            </div>
           ))}
         </div>
       )}
@@ -504,6 +596,139 @@ export function ConversationsPage() {
           </div>
         ) : null}
       </Modal>
+
+      {/* Modal de edição */}
+      <Modal
+        open={Boolean(editingConv)}
+        onClose={() => setEditingConv(null)}
+        title="Editar metadados da conversa"
+      >
+        <form onSubmit={handleEditSubmit} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Título *
+            </label>
+            <input
+              type="text"
+              required
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+            />
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Provedor de IA
+              </label>
+              <select
+                value={editProvider}
+                onChange={(e) => setEditProvider(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+              >
+                <option value="chatgpt">ChatGPT (OpenAI)</option>
+                <option value="gemini">Gemini (Google)</option>
+                <option value="grok">Grok (xAI)</option>
+                <option value="claude">Claude (Anthropic)</option>
+                <option value="other">Outro</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Validação
+              </label>
+              <select
+                value={editValidation}
+                onChange={(e) => setEditValidation(e.target.value as ValidationStatus)}
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+              >
+                <option value="pending">Pendente de validação</option>
+                <option value="needs_review">Em revisão</option>
+                <option value="validated">Validado pelo proprietário</option>
+                <option value="rejected">Descartado</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Categoria
+              </label>
+              <select
+                value={editCategoryId}
+                onChange={(e) => setEditCategoryId(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+              >
+                <option value="">Sem categoria</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.code ? `${c.code} — ${c.name}` : c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Projeto vinculado
+              </label>
+              <select
+                value={editProjectId}
+                onChange={(e) => setEditProjectId(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+              >
+                <option value="">Nenhum projeto</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Resumo contextual
+            </label>
+            <textarea
+              rows={3}
+              value={editSummary}
+              onChange={(e) => setEditSummary(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+            />
+          </div>
+
+          <div className="flex justify-end gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => setEditingConv(null)}
+              className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              disabled={savingEdit}
+              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {savingEdit ? 'Salvando...' : 'Salvar alterações'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+        title="Excluir conversa"
+        message={`Deseja excluir permanentemente a conversa "${deleteTarget?.title}" e todas as suas mensagens? Esta ação não pode ser desfeita.`}
+        confirmLabel="Excluir"
+        destructive
+        loading={deleting}
+      />
     </div>
   );
 }

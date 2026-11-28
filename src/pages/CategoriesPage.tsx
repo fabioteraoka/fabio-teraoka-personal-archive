@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Archive, ArchiveRestore, ArrowDown, ArrowUp, Pencil, Plus } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowDown, ArrowUp, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useAuth } from '../components/AuthContext';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../components/EmptyState';
@@ -26,6 +26,9 @@ export function CategoriesPage() {
 
   const [archiveTarget, setArchiveTarget] = useState<Category | null>(null);
   const [archiving, setArchiving] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] = useState<Category | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -136,6 +139,23 @@ export function CategoriesPage() {
       setError(err instanceof Error ? err.message : 'Erro ao alterar status.');
     } finally {
       setArchiving(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await apiRequest(`/api/categories/${deleteTarget.id}`, {
+        method: 'DELETE',
+      });
+      setFeedback(`Categoria "${deleteTarget.name}" excluída.`);
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao excluir categoria.');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -272,6 +292,14 @@ export function CategoriesPage() {
                         <Archive className="h-4 w-4" />
                       )}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(cat)}
+                      aria-label="Excluir categoria"
+                      className="rounded-lg p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-400"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
                   </div>
                 </div>
 
@@ -301,9 +329,18 @@ export function CategoriesPage() {
                           <button
                             type="button"
                             onClick={() => setArchiveTarget(sub)}
+                            aria-label="Arquivar subcategoria"
                             className="rounded p-1 text-slate-400 hover:text-slate-700"
                           >
                             <Archive className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(sub)}
+                            aria-label="Excluir subcategoria"
+                            className="rounded p-1 text-slate-400 hover:text-red-600"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       </div>
@@ -425,6 +462,17 @@ export function CategoriesPage() {
         }
         confirmLabel={archiveTarget?.is_archived ? 'Restaurar' : 'Arquivar'}
         loading={archiving}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+        title="Excluir categoria"
+        message={`Deseja excluir permanentemente a categoria "${deleteTarget?.name}"? Esta ação não pode ser desfeita.`}
+        confirmLabel="Excluir"
+        destructive
+        loading={deleting}
       />
     </div>
   );

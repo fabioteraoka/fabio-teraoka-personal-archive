@@ -98,8 +98,14 @@ export interface DiagnosticsReport {
 }
 
 export type AiSourceApp = 'chatgpt' | 'gemini' | 'grok' | 'claude' | 'custom';
-export type AiIngestionScope = 'ingest:conversation' | 'ingest:knowledge' | 'ingest:document';
-export type AiIngestionTargetKind = 'conversation' | 'knowledge_note' | 'document';
+export type AiIngestionScope =
+  | 'ingest:conversation'
+  | 'ingest:knowledge'
+  | 'ingest:decision'
+  | 'ingest:document'
+  | 'update:records'
+  | 'read:authorized';
+export type AiIngestionTargetKind = 'conversation' | 'knowledge_note' | 'decision' | 'document';
 export type AiReviewStatus = 'pending_review' | 'approved' | 'rejected';
 
 export interface AiIntegrationKey {
@@ -108,6 +114,7 @@ export interface AiIntegrationKey {
   source_app: AiSourceApp;
   key_prefix: string;
   scopes: AiIngestionScope[];
+  auto_publish?: boolean;
   last_used_at: string | null;
   expires_at: string | null;
   revoked_at: string | null;

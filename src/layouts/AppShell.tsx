@@ -71,7 +71,7 @@ export function AppShell({
   onOpenPublicArea,
   children,
 }: AppShellProps) {
-  const { authUser, devAuthBypass, systemStatus, loginWithGoogle, logout } = useAuth();
+  const { authUser, authError, devAuthBypass, systemStatus, loginWithGoogle, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -261,6 +261,28 @@ export function AppShell({
         {devAuthBypass && (
           <div className="border-b border-amber-200/80 bg-amber-50/70 px-4 py-1.5 text-xs text-amber-900 sm:px-6 dark:border-amber-900/40 dark:bg-amber-950/25 dark:text-amber-200">
             Modo de desenvolvimento — autenticação temporariamente desativada
+          </div>
+        )}
+
+        {authError && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-900 sm:px-6 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200">
+            <span>{authError}</span>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => void loginWithGoogle()}
+                className="font-semibold text-rose-700 hover:underline dark:text-rose-300"
+              >
+                Tentar outra conta Google
+              </button>
+              <button
+                type="button"
+                onClick={() => void logout()}
+                className="text-slate-600 hover:underline dark:text-slate-300"
+              >
+                Limpar sessão
+              </button>
+            </div>
           </div>
         )}
 

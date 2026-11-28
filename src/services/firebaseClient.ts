@@ -194,8 +194,32 @@ export async function signInWithGoogle(): Promise<User> {
   }
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
-  const result = await signInWithPopup(auth, provider);
-  return result.user;
+  try {
+    const result = await signInWithPopup(auth, provider);
+    return result.user;
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'O navegador bloqueou a janela de login do Google. Permita pop-ups para este site e tente novamente.'
+      );
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('A janela de login com o Google foi fechada antes da conclusão.');
+    }
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(
+        'Este domínio ainda não está autorizado no Firebase Authentication para login com Google.'
+      );
+    }
+    if (code === 'auth/network-request-failed') {
+      throw new Error('Falha de conexão ao contatar o serviço de autenticação do Google.');
+    }
+    throw err;
+  }
 }
 
 export async function signOutFirebase(): Promise<void> {

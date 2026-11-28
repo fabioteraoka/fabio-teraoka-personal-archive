@@ -72,6 +72,7 @@ export type AiIngestPayload = z.infer<typeof AiIngestPayloadSchema>;
 const REQUIRED_SCOPE_BY_TARGET: Record<AiIngestionTargetKind, AiIngestionScope> = {
   conversation: 'ingest:conversation',
   knowledge_note: 'ingest:knowledge',
+  decision: 'ingest:decision',
   document: 'ingest:document',
 };
 

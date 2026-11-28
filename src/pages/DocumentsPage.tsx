@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { FilePlus2, FileText, Upload } from 'lucide-react';
+import { Eye, FilePlus2, FileText, Pencil, Trash2, Upload } from 'lucide-react';
 import { useAuth } from '../components/AuthContext';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
 import { apiRequest } from '../services/apiClient';
@@ -14,6 +15,7 @@ import type {
 } from '../types/archive';
 import {
   formatBytes,
+  formatDateBR,
   formatDateTimeBR,
   ORIGIN_LABELS,
   shortHash,
@@ -61,15 +63,23 @@ export function DocumentsPage() {
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
-  // Manual document modal
+  // Manual document create / edit modal
   const [docModalOpen, setDocModalOpen] = useState(false);
+  const [editingDoc, setEditingDoc] = useState<DocumentRecord | null>(null);
   const [docTitle, setDocTitle] = useState('');
   const [docDesc, setDocDesc] = useState('');
+  const [docType, setDocType] = useState('manual');
+  const [docDate, setDocDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [docContent, setDocContent] = useState('');
   const [docSummary, setDocSummary] = useState('');
   const [docCatId, setDocCatId] = useState('');
   const [docProjId, setDocProjId] = useState('');
   const [savingDoc, setSavingDoc] = useState(false);
+
+  // Viewer & delete state
+  const [viewingDoc, setViewingDoc] = useState<DocumentRecord | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DocumentRecord | null>(null);
+  const [deletingDoc, setDeletingDoc] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -148,37 +158,95 @@ export function DocumentsPage() {
     }
   };
 
-  const handleCreateManualDoc = async (e: FormEvent) => {
+  const openCreateDoc = () => {
+    setEditingDoc(null);
+    setDocTitle('');
+    setDocDesc('');
+    setDocType('manual');
+    setDocDate(new Date().toISOString().slice(0, 10));
+    setDocContent('');
+    setDocSummary('');
+    setDocCatId('');
+    setDocProjId('');
+    setDocModalOpen(true);
+  };
+
+  const openEditDoc = (doc: DocumentRecord) => {
+    setEditingDoc(doc);
+    setDocTitle(doc.title);
+    setDocDesc(doc.description ?? '');
+    setDocType(doc.document_type || 'manual');
+    setDocDate(doc.document_date ? doc.document_date.slice(0, 10) : new Date().toISOString().slice(0, 10));
+    setDocContent(doc.original_content ?? '');
+    setDocSummary(doc.summary ?? '');
+    setDocCatId(doc.category_id ?? '');
+    setDocProjId(doc.project_id ?? '');
+    setViewingDoc(null);
+    setDocModalOpen(true);
+  };
+
+  const handleCreateOrEditDoc = async (e: FormEvent) => {
     e.preventDefault();
     if (docTitle.trim().length < 2) return;
     setSavingDoc(true);
     try {
-      await apiRequest('/api/documents', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: docTitle.trim(),
-          description: docDesc.trim() || null,
-          original_content: docContent.trim() || null,
-          summary: docSummary.trim() || null,
-          category_id: docCatId || null,
-          project_id: docProjId || null,
-          document_type: 'manual',
-          origin_type: 'owner_confirmed',
-          validation_status: 'validated',
-          privacy_level: 'private',
-        }),
-      });
+      const payload = {
+        title: docTitle.trim(),
+        description: docDesc.trim() || null,
+        original_content: docContent.trim() || null,
+        summary: docSummary.trim() || null,
+        category_id: docCatId || null,
+        project_id: docProjId || null,
+        document_type: docType.trim() || 'manual',
+        document_date: docDate || null,
+        origin_type: editingDoc?.origin_type ?? 'owner_confirmed',
+        validation_status: editingDoc?.validation_status ?? 'validated',
+        privacy_level: editingDoc?.privacy_level ?? 'private',
+      };
+      if (editingDoc) {
+        await apiRequest(`/api/documents/${editingDoc.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setFeedback('Documento atualizado com sucesso.');
+      } else {
+        await apiRequest('/api/documents', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setFeedback('Documento cadastrado com sucesso.');
+      }
       setDocModalOpen(false);
+      setEditingDoc(null);
       setDocTitle('');
       setDocDesc('');
       setDocContent('');
       setDocSummary('');
-      setFeedback('Documento cadastrado com sucesso.');
       await loadData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao cadastrar documento.');
+      setError(err instanceof Error ? err.message : 'Erro ao salvar documento.');
     } finally {
       setSavingDoc(false);
+    }
+  };
+
+  const handleConfirmDeleteDoc = async () => {
+    if (!deleteTarget) return;
+    setDeletingDoc(true);
+    try {
+      await apiRequest(`/api/documents/${deleteTarget.id}`, {
+        method: 'DELETE',
+      });
+      if (viewingDoc?.id === deleteTarget.id) {
+        setViewingDoc(null);
+      }
+      setFeedback(`Documento "${deleteTarget.title}" excluído.`);
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao excluir documento.');
+    } finally {
+      setDeletingDoc(false);
     }
   };
 
@@ -199,7 +267,7 @@ export function DocumentsPage() {
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setDocModalOpen(true)}
+            onClick={openCreateDoc}
             className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <FilePlus2 className="h-4 w-4" />
@@ -277,16 +345,21 @@ export function DocumentsPage() {
                   <th className="px-4 py-3">Integridade SHA-256</th>
                   <th className="px-4 py-3">Origem e validação</th>
                   <th className="px-4 py-3 text-right">Tamanho</th>
+                  <th className="px-4 py-3 text-right">Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {documents.map((doc) => (
                   <tr key={doc.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                     <td className="px-4 py-3.5">
-                      <div className="flex items-start gap-2.5">
-                        <FileText className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                      <button
+                        type="button"
+                        onClick={() => setViewingDoc(doc)}
+                        className="flex items-start gap-2.5 text-left group"
+                      >
+                        <FileText className="mt-0.5 h-4 w-4 shrink-0 text-slate-400 group-hover:text-blue-600" />
                         <div>
-                          <p className="font-medium text-slate-900 dark:text-slate-100">
+                          <p className="font-medium text-slate-900 group-hover:text-blue-700 dark:text-slate-100 dark:group-hover:text-blue-300">
                             {doc.title}
                           </p>
                           {doc.original_filename && (
@@ -295,7 +368,7 @@ export function DocumentsPage() {
                             </p>
                           )}
                         </div>
-                      </div>
+                      </button>
                     </td>
                     <td className="px-4 py-3.5 text-xs text-slate-600 dark:text-slate-300">
                       {doc.category_name || 'Sem categoria'}
@@ -309,6 +382,34 @@ export function DocumentsPage() {
                     </td>
                     <td className="px-4 py-3.5 text-right font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
                       {formatBytes(doc.file_size_bytes)}
+                    </td>
+                    <td className="px-4 py-3.5 text-right">
+                      <div className="inline-flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setViewingDoc(doc)}
+                          aria-label={`Visualizar documento ${doc.title}`}
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                        >
+                          <Eye className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEditDoc(doc)}
+                          aria-label={`Editar documento ${doc.title}`}
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(doc)}
+                          aria-label={`Excluir documento ${doc.title}`}
+                          className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-400"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -557,26 +658,55 @@ export function DocumentsPage() {
         </form>
       </Modal>
 
-      {/* Modal Novo Documento */}
+      {/* Modal Novo / Editar Documento */}
       <Modal
         open={docModalOpen}
-        onClose={() => setDocModalOpen(false)}
-        title="Cadastrar documento textual"
+        onClose={() => {
+          setDocModalOpen(false);
+          setEditingDoc(null);
+        }}
+        title={editingDoc ? 'Editar documento' : 'Cadastrar documento textual'}
+        maxWidthClass="max-w-3xl"
       >
-        <form onSubmit={handleCreateManualDoc} className="space-y-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-              Título *
-            </label>
-            <input
-              type="text"
-              required
-              value={docTitle}
-              onChange={(e) => setDocTitle(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
-            />
+        <form onSubmit={handleCreateOrEditDoc} className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Título *
+              </label>
+              <input
+                type="text"
+                required
+                value={docTitle}
+                onChange={(e) => setDocTitle(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Data do documento
+              </label>
+              <input
+                type="date"
+                value={docDate}
+                onChange={(e) => setDocDate(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+              />
+            </div>
           </div>
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Tipo
+              </label>
+              <input
+                type="text"
+                value={docType}
+                onChange={(e) => setDocType(e.target.value)}
+                placeholder="manual, nota, ata..."
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+              />
+            </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Categoria
@@ -628,7 +758,7 @@ export function DocumentsPage() {
               Conteúdo original
             </label>
             <textarea
-              rows={4}
+              rows={5}
               value={docContent}
               onChange={(e) => setDocContent(e.target.value)}
               className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
@@ -648,7 +778,10 @@ export function DocumentsPage() {
           <div className="flex justify-end gap-3 pt-2">
             <button
               type="button"
-              onClick={() => setDocModalOpen(false)}
+              onClick={() => {
+                setDocModalOpen(false);
+                setEditingDoc(null);
+              }}
               className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
             >
               Cancelar
@@ -658,11 +791,124 @@ export function DocumentsPage() {
               disabled={savingDoc}
               className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
             >
-              {savingDoc ? 'Salvando...' : 'Salvar documento'}
+              {savingDoc ? 'Salvando...' : editingDoc ? 'Salvar alterações' : 'Salvar documento'}
             </button>
           </div>
         </form>
       </Modal>
+
+      {/* Modal Visualizar Documento */}
+      <Modal
+        open={Boolean(viewingDoc)}
+        onClose={() => setViewingDoc(null)}
+        title={viewingDoc?.title ?? 'Documento'}
+        maxWidthClass="max-w-3xl"
+      >
+        {viewingDoc && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+              <div className="flex flex-wrap items-center gap-2">
+                <span>{ORIGIN_LABELS[viewingDoc.origin_type]}</span>
+                <span aria-hidden="true">·</span>
+                <span>{VALIDATION_LABELS[viewingDoc.validation_status]}</span>
+                {viewingDoc.category_name && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{viewingDoc.category_name}</span>
+                  </>
+                )}
+                {viewingDoc.project_title && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>Projeto: {viewingDoc.project_title}</span>
+                  </>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openEditDoc(viewingDoc)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  <span>Editar</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget(viewingDoc)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-900/50 dark:text-red-400 dark:hover:bg-red-950/30"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Excluir</span>
+                </button>
+              </div>
+            </div>
+
+            <dl className="grid gap-3 rounded-lg bg-slate-50 p-3 text-xs dark:bg-slate-900/60 sm:grid-cols-3">
+              <div>
+                <dt className="text-slate-500">Data</dt>
+                <dd className="mt-0.5 font-mono text-slate-800 dark:text-slate-200">
+                  {viewingDoc.document_date ? formatDateBR(viewingDoc.document_date) : formatDateTimeBR(viewingDoc.created_at)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">Tamanho</dt>
+                <dd className="mt-0.5 font-mono text-slate-800 dark:text-slate-200">
+                  {formatBytes(viewingDoc.file_size_bytes)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">SHA-256</dt>
+                <dd className="mt-0.5 font-mono text-slate-800 dark:text-slate-200 break-all">
+                  {viewingDoc.sha256_hash ?? 'Não calculado'}
+                </dd>
+              </div>
+            </dl>
+
+            {viewingDoc.description && (
+              <div>
+                <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">Descrição</p>
+                <p className="mt-1 text-sm text-slate-700 dark:text-slate-300">{viewingDoc.description}</p>
+              </div>
+            )}
+
+            {viewingDoc.summary && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/40">
+                <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">Resumo</p>
+                <p className="mt-1 whitespace-pre-wrap text-sm text-slate-700 dark:text-slate-300">
+                  {viewingDoc.summary}
+                </p>
+              </div>
+            )}
+
+            <div>
+              <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                Conteúdo original preservado
+              </p>
+              {viewingDoc.original_content ? (
+                <pre className="mt-1 max-h-80 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-200 bg-white p-4 font-sans text-sm leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+                  {viewingDoc.original_content}
+                </pre>
+              ) : (
+                <p className="mt-1 text-xs text-slate-500">
+                  Nenhum texto extraído disponível para este registro.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDeleteDoc()}
+        title="Excluir documento"
+        message={`Deseja excluir permanentemente o documento "${deleteTarget?.title}"? Esta ação não pode ser desfeita.`}
+        confirmLabel="Excluir"
+        destructive
+        loading={deletingDoc}
+      />
     </div>
   );
 }

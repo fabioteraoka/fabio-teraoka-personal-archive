@@ -60,6 +60,7 @@ import {
   resolveBackupAlertRecord,
 } from '../services/backupService.ts';
 import { runIntegrationDiagnostics } from '../services/diagnosticsService.ts';
+import { firestoreAiBridge } from '../services/firestoreAiBridgeService.ts';
 import { IMPORTER_REGISTRY, processSourceImport } from '../services/importService.ts';
 import {
   CategoryInputSchema,
@@ -1017,6 +1018,47 @@ privateRoutes.post('/admin/ai-ingestion/:id/reject', requireDatabase, async (req
   } catch (err) {
     console.error('[AI Queue] Erro ao rejeitar:', err instanceof Error ? err.message : err);
     res.status(500).json({ error: 'DB_ERROR', message: 'Erro ao rejeitar item da fila.' });
+  }
+});
+
+// Sincronização autenticada entre Cloud Firestore (cliente proprietário) e o bridge HTTPS da API de IAs
+privateRoutes.post('/admin/ai-bridge/sync', (req: AuthenticatedRequest, res) => {
+  if (req.isDevBypass || !req.verifiedByIdToken) {
+    res.status(403).json({
+      error: 'AUTH_REQUIRED',
+      message: 'Sincronização da API de IAs exige sessão Google verificada.',
+    });
+    return;
+  }
+
+  try {
+    const syncResult = firestoreAiBridge.syncFromFirestore(req.body ?? {});
+    res.json(syncResult);
+  } catch (err) {
+    res.status(400).json({
+      error: 'BRIDGE_SYNC_ERROR',
+      message: err instanceof Error ? err.message : 'Dados inválidos na sincronização do bridge.',
+    });
+  }
+});
+
+privateRoutes.post('/admin/ai-bridge/ack', (req: AuthenticatedRequest, res) => {
+  if (req.isDevBypass || !req.verifiedByIdToken) {
+    res.status(403).json({
+      error: 'AUTH_REQUIRED',
+      message: 'Confirmação de sincronização exige sessão Google verificada.',
+    });
+    return;
+  }
+
+  try {
+    const ackResult = firestoreAiBridge.acknowledgeSyncedItems(req.body ?? {});
+    res.json(ackResult);
+  } catch (err) {
+    res.status(400).json({
+      error: 'BRIDGE_ACK_ERROR',
+      message: err instanceof Error ? err.message : 'Dados inválidos ao confirmar sincronização.',
+    });
   }
 });
 

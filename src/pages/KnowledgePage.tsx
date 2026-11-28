@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { BookOpen, Pencil, Plus } from 'lucide-react';
+import { BookOpen, Pencil, Plus, Trash2 } from 'lucide-react';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
 import { apiRequest } from '../services/apiClient';
@@ -40,6 +41,8 @@ export function KnowledgePage() {
   const [originType, setOriginType] = useState<OriginType>('pending_validation');
   const [validationStatus, setValidationStatus] = useState<ValidationStatus>('pending');
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<KnowledgeNote | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -136,6 +139,23 @@ export function KnowledgePage() {
     }
   };
 
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await apiRequest(`/api/knowledge/${deleteTarget.id}`, {
+        method: 'DELETE',
+      });
+      setFeedback(`Conhecimento "${deleteTarget.title}" excluído.`);
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao excluir conhecimento.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -214,14 +234,24 @@ export function KnowledgePage() {
                     {note.title}
                   </h3>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => openEdit(note)}
-                  aria-label="Editar conhecimento"
-                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                >
-                  <Pencil className="h-4 w-4" />
-                </button>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => openEdit(note)}
+                    aria-label="Editar conhecimento"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  >
+                    <Pencil className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(note)}
+                    aria-label="Excluir conhecimento"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-400"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
 
               <div className="mt-4 grid gap-4 border-t border-slate-100 pt-4 md:grid-cols-2 dark:border-slate-800/80">
@@ -444,6 +474,17 @@ export function KnowledgePage() {
           </div>
         </form>
       </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+        title="Excluir registro de conhecimento"
+        message={`Deseja excluir permanentemente o conhecimento "${deleteTarget?.title}"? Esta ação não pode ser desfeita.`}
+        confirmLabel="Excluir"
+        destructive
+        loading={deleting}
+      />
     </div>
   );
 }

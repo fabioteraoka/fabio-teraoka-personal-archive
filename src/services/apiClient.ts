@@ -23,7 +23,8 @@ function shouldUseFirestoreStore(path: string): boolean {
     path.startsWith('/api/system/') ||
     path.startsWith('/api/health') ||
     path === '/api/me' ||
-    path.startsWith('/api/integrations/')
+    path.startsWith('/api/integrations/') ||
+    path.startsWith('/api/admin/ai-bridge/')
   ) {
     return false;
   }

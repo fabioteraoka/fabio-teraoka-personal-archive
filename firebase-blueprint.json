@@ -277,6 +277,7 @@
         "keyPrefix": { "type": "string", "minLength": 4, "maxLength": 32 },
         "keyHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
         "scopes": { "type": "array" },
+        "autoPublish": { "type": "boolean" },
         "revokedAt": { "type": "string", "maxLength": 40 },
         "expiresAt": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -286,7 +287,7 @@
     },
     "AiIngestionQueueItem": {
       "title": "AiIngestionQueueItem",
-      "description": "Item recebido de IA em quarentena aguardando aprovação manual.",
+      "description": "Item recebido de IA em quarentena ou publicado automaticamente com rastreabilidade.",
       "type": "object",
       "properties": {
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -294,7 +295,7 @@
         "sourceApp": { "type": "string", "enum": ["chatgpt", "gemini", "grok", "claude", "custom"] },
         "externalId": { "type": "string", "minLength": 1, "maxLength": 160 },
         "idempotencyKey": { "type": "string", "maxLength": 160 },
-        "targetKind": { "type": "string", "enum": ["conversation", "knowledge_note", "document"] },
+        "targetKind": { "type": "string", "enum": ["conversation", "knowledge_note", "decision", "document"] },
         "title": { "type": "string", "minLength": 1, "maxLength": 300 },
         "rawContentText": { "type": "string", "maxLength": 200000 },
         "payloadSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },

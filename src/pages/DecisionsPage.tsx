@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { GitCommitHorizontal, Plus } from 'lucide-react';
+import { GitCommitHorizontal, Pencil, Plus, Trash2 } from 'lucide-react';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
 import { apiRequest } from '../services/apiClient';
@@ -15,6 +16,7 @@ export function DecisionsPage() {
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<DecisionRecord | null>(null);
   const [title, setTitle] = useState('');
   const [context, setContext] = useState('');
   const [decisionMade, setDecisionMade] = useState('');
@@ -23,6 +25,9 @@ export function DecisionsPage() {
   const [projectId, setProjectId] = useState('');
   const [decidedAt, setDecidedAt] = useState(() => new Date().toISOString().slice(0, 10));
   const [saving, setSaving] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] = useState<DecisionRecord | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -47,37 +52,88 @@ export function DecisionsPage() {
     void loadData();
   }, [loadData]);
 
+  const openCreate = () => {
+    setEditing(null);
+    setTitle('');
+    setContext('');
+    setDecisionMade('');
+    setRationale('');
+    setCategoryId('');
+    setProjectId('');
+    setDecidedAt(new Date().toISOString().slice(0, 10));
+    setModalOpen(true);
+  };
+
+  const openEdit = (dec: DecisionRecord) => {
+    setEditing(dec);
+    setTitle(dec.title);
+    setContext(dec.context ?? '');
+    setDecisionMade(dec.decision_made);
+    setRationale(dec.rationale ?? '');
+    setCategoryId(dec.category_id ?? '');
+    setProjectId(dec.project_id ?? '');
+    setDecidedAt(dec.decided_at ? dec.decided_at.slice(0, 10) : new Date().toISOString().slice(0, 10));
+    setModalOpen(true);
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (title.trim().length < 2 || decisionMade.trim().length < 2) return;
     setSaving(true);
     try {
-      await apiRequest('/api/decisions', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: title.trim(),
-          context: context.trim() || null,
-          decision_made: decisionMade.trim(),
-          rationale: rationale.trim() || null,
-          category_id: categoryId || null,
-          project_id: projectId || null,
-          decided_at: decidedAt ? `${decidedAt}T12:00:00Z` : null,
-          origin_type: 'owner_confirmed',
-          validation_status: 'validated',
-          privacy_level: 'private',
-        }),
-      });
+      const payload = {
+        title: title.trim(),
+        context: context.trim() || null,
+        decision_made: decisionMade.trim(),
+        rationale: rationale.trim() || null,
+        category_id: categoryId || null,
+        project_id: projectId || null,
+        decided_at: decidedAt ? `${decidedAt}T12:00:00Z` : null,
+        origin_type: editing?.origin_type ?? 'owner_confirmed',
+        validation_status: editing?.validation_status ?? 'validated',
+        privacy_level: editing?.privacy_level ?? 'private',
+      };
+      if (editing) {
+        await apiRequest(`/api/decisions/${editing.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        setFeedback('Decisão atualizada.');
+      } else {
+        await apiRequest('/api/decisions', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setFeedback('Decisão registrada com histórico e justificativa.');
+      }
       setModalOpen(false);
+      setEditing(null);
       setTitle('');
       setContext('');
       setDecisionMade('');
       setRationale('');
-      setFeedback('Decisão registrada com histórico e justificativa.');
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao registrar decisão.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await apiRequest(`/api/decisions/${deleteTarget.id}`, {
+        method: 'DELETE',
+      });
+      setFeedback(`Decisão "${deleteTarget.title}" excluída.`);
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao excluir decisão.');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -94,7 +150,7 @@ export function DecisionsPage() {
         </div>
         <button
           type="button"
-          onClick={() => setModalOpen(true)}
+          onClick={openCreate}
           className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
         >
           <Plus className="h-4 w-4" />
@@ -119,7 +175,7 @@ export function DecisionsPage() {
           action={
             <button
               type="button"
-              onClick={() => setModalOpen(true)}
+              onClick={openCreate}
               className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700"
             >
               Registrar primeira decisão
@@ -133,28 +189,50 @@ export function DecisionsPage() {
               key={dec.id}
               className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#0F1623]"
             >
-              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <GitCommitHorizontal className="h-3.5 w-3.5" />
-                <span className="font-mono tabular-nums">{formatDateBR(dec.decided_at)}</span>
-                <span aria-hidden="true">·</span>
-                <span>{ORIGIN_LABELS[dec.origin_type]}</span>
-                {dec.category_name && (
-                  <>
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <GitCommitHorizontal className="h-3.5 w-3.5" />
+                    <span className="font-mono tabular-nums">{formatDateBR(dec.decided_at)}</span>
                     <span aria-hidden="true">·</span>
-                    <span>{dec.category_name}</span>
-                  </>
-                )}
-                {dec.project_title && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>Projeto: {dec.project_title}</span>
-                  </>
-                )}
-              </div>
+                    <span>{ORIGIN_LABELS[dec.origin_type]}</span>
+                    {dec.category_name && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{dec.category_name}</span>
+                      </>
+                    )}
+                    {dec.project_title && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Projeto: {dec.project_title}</span>
+                      </>
+                    )}
+                  </div>
 
-              <h3 className="mt-2 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                {dec.title}
-              </h3>
+                  <h3 className="mt-2 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                    {dec.title}
+                  </h3>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => openEdit(dec)}
+                    aria-label="Editar decisão"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  >
+                    <Pencil className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(dec)}
+                    aria-label="Excluir decisão"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-400"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
 
               <div className="mt-3 space-y-2.5 text-sm text-slate-700 dark:text-slate-300">
                 <div>
@@ -185,7 +263,14 @@ export function DecisionsPage() {
         </div>
       )}
 
-      <Modal open={modalOpen} onClose={() => setModalOpen(false)} title="Registrar decisão">
+      <Modal
+        open={modalOpen}
+        onClose={() => {
+          setModalOpen(false);
+          setEditing(null);
+        }}
+        title={editing ? 'Editar decisão' : 'Registrar decisão'}
+      >
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -298,11 +383,22 @@ export function DecisionsPage() {
               disabled={saving}
               className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
             >
-              {saving ? 'Salvando...' : 'Registrar decisão'}
+              {saving ? 'Salvando...' : editing ? 'Salvar alterações' : 'Registrar decisão'}
             </button>
           </div>
         </form>
       </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+        title="Excluir decisão"
+        message={`Deseja excluir permanentemente a decisão "${deleteTarget?.title}"? Esta ação não pode ser desfeita.`}
+        confirmLabel="Excluir"
+        destructive
+        loading={deleting}
+      />
     </div>
   );
 }

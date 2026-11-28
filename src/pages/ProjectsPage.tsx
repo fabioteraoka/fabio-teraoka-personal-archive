@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { FolderPlus, Pencil } from 'lucide-react';
+import { FolderPlus, Pencil, Trash2 } from 'lucide-react';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
 import { apiRequest } from '../services/apiClient';
@@ -28,6 +29,8 @@ export function ProjectsPage() {
   const [targetDate, setTargetDate] = useState('');
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Project | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -118,6 +121,23 @@ export function ProjectsPage() {
     }
   };
 
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await apiRequest(`/api/projects/${deleteTarget.id}`, {
+        method: 'DELETE',
+      });
+      setFeedback(`Projeto "${deleteTarget.title}" excluído.`);
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao excluir projeto.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const filtered =
     statusFilter === 'all' ? projects : projects.filter((p) => p.status === statusFilter);
 
@@ -202,14 +222,24 @@ export function ProjectsPage() {
                   <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
                     {project.title}
                   </h3>
-                  <button
-                    type="button"
-                    onClick={() => openEdit(project)}
-                    aria-label={`Editar projeto ${project.title}`}
-                    className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                  >
-                    <Pencil className="h-4 w-4" />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => openEdit(project)}
+                      aria-label={`Editar projeto ${project.title}`}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    >
+                      <Pencil className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(project)}
+                      aria-label={`Excluir projeto ${project.title}`}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-400"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
                 {project.description && (
                   <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
@@ -358,6 +388,17 @@ export function ProjectsPage() {
           </div>
         </form>
       </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+        title="Excluir projeto"
+        message={`Deseja excluir permanentemente o projeto "${deleteTarget?.title}"? Esta ação não pode ser desfeita.`}
+        confirmLabel="Excluir"
+        destructive
+        loading={deleting}
+      />
     </div>
   );
 }

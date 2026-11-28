@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Copy,
   Cpu,
   Database,
   HardDrive,
@@ -22,6 +23,7 @@ import { useAuth } from '../components/AuthContext';
 import { EmptyState, ErrorState, LoadingState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
 import { apiRequest } from '../services/apiClient';
+import { syncFirestoreWithAiBridge } from '../services/firestoreArchiveStore';
 import type {
   AiIngestionQueueItem,
   AiIngestionScope,
@@ -90,10 +92,29 @@ const AI_APP_LABELS: Record<AiSourceApp, string> = {
 };
 
 const ALL_SCOPES: Array<{ id: AiIngestionScope; label: string }> = [
-  { id: 'ingest:conversation', label: 'Conversas (ingest:conversation)' },
+  { id: 'ingest:conversation', label: 'Conversas e resumos (ingest:conversation)' },
   { id: 'ingest:knowledge', label: 'Conhecimentos (ingest:knowledge)' },
+  { id: 'ingest:decision', label: 'Decisões (ingest:decision)' },
   { id: 'ingest:document', label: 'Documentos (ingest:document)' },
+  { id: 'update:records', label: 'Atualizar registros existentes (update:records)' },
+  { id: 'read:authorized', label: 'Consultar contexto e registros autorizados (read:authorized)' },
 ];
+
+const DEFAULT_AI_SCOPES: AiIngestionScope[] = [
+  'ingest:conversation',
+  'ingest:knowledge',
+  'ingest:decision',
+  'ingest:document',
+  'update:records',
+  'read:authorized',
+];
+
+const TARGET_KIND_LABELS: Record<string, string> = {
+  conversation: 'Conversa',
+  knowledge_note: 'Conhecimento',
+  decision: 'Decisão',
+  document: 'Documento',
+};
 
 export function AdminPage() {
   const { systemStatus, devAuthBypass, refreshStatus, loginWithGoogle } = useAuth();
@@ -115,10 +136,13 @@ export function AdminPage() {
   const [keyModalOpen, setKeyModalOpen] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
   const [newKeyApp, setNewKeyApp] = useState<AiSourceApp>('chatgpt');
-  const [newKeyScopes, setNewKeyScopes] = useState<AiIngestionScope[]>(['ingest:conversation']);
+  const [newKeyScopes, setNewKeyScopes] = useState<AiIngestionScope[]>(DEFAULT_AI_SCOPES);
+  const [newKeyAutoPublish, setNewKeyAutoPublish] = useState(true);
   const [newKeyExpiryDays, setNewKeyExpiryDays] = useState('90');
   const [creatingKey, setCreatingKey] = useState(false);
   const [createdPlaintextKey, setCreatedPlaintextKey] = useState<string | null>(null);
+  const [syncingBridge, setSyncingBridge] = useState(false);
+  const [copiedOpenApi, setCopiedOpenApi] = useState(false);
 
   // Backup e restauração
   const [backupOverview, setBackupOverview] = useState<BackupOverview | null>(null);
@@ -301,6 +325,7 @@ export function AdminPage() {
             name: newKeyName.trim(),
             source_app: newKeyApp,
             scopes: newKeyScopes,
+            auto_publish: newKeyAutoPublish,
             expires_in_days: newKeyExpiryDays ? Number.parseInt(newKeyExpiryDays, 10) : null,
           }),
         }
@@ -312,6 +337,40 @@ export function AdminPage() {
       setAiError(err instanceof Error ? err.message : 'Erro ao criar chave de integração.');
     } finally {
       setCreatingKey(false);
+    }
+  };
+
+  const handleSyncBridge = async () => {
+    setSyncingBridge(true);
+    setAiError(null);
+    setFeedback(null);
+    try {
+      const res = await syncFirestoreWithAiBridge();
+      setFeedback(
+        res.importedCount > 0
+          ? `Sincronização concluída: ${res.importedCount} registro(s) sincronizado(s) com o Firestore.`
+          : 'Sincronização concluída: nenhum registro pendente na ponte de ingestão.'
+      );
+      await Promise.all([loadAiIngestion(), loadDiagnostics()]);
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Erro ao sincronizar ponte de ingestão.');
+    } finally {
+      setSyncingBridge(false);
+    }
+  };
+
+  const openApiUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/api/integrations/ai/openapi.json`
+      : '/api/integrations/ai/openapi.json';
+
+  const handleCopyOpenApi = async () => {
+    try {
+      await navigator.clipboard.writeText(openApiUrl);
+      setCopiedOpenApi(true);
+      setTimeout(() => setCopiedOpenApi(false), 2000);
+    } catch {
+      setFeedback(`URL OpenAPI: ${openApiUrl}`);
     }
   };
 
@@ -665,25 +724,94 @@ export function AdminPage() {
           <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#0F1623] sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Endpoint de Entrada para Sistemas de IA (POST /api/integrations/ai/ingest)
+                API Autenticada para ChatGPT e Outras IAs
               </h3>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Credenciais individuais revogáveis com escopos por origem. Todo conteúdo recebido entra em fila de quarentena (origin_type = ai_generated) e exige aprovação manual antes de ir ao arquivo.
+                Credenciais individuais revogáveis com escopos granulares e deduplicação por{' '}
+                <code className="font-mono">external_id</code> /{' '}
+                <code className="font-mono">SHA-256</code>. Registros externos recebem sempre origem{' '}
+                <code className="font-mono">ai_generated</code> e nunca acessam itens marcados como restritos.
               </p>
             </div>
-            <button
-              type="button"
-              disabled={devAuthBypass || !systemStatus?.database.connected}
-              onClick={() => {
-                setCreatedPlaintextKey(null);
-                setKeyModalOpen(true);
-              }}
-              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>Nova credencial</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isFirestoreMode && (
+                <button
+                  type="button"
+                  disabled={devAuthBypass || !systemStatus?.database.connected || syncingBridge}
+                  onClick={() => void handleSyncBridge()}
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncingBridge ? 'animate-spin' : ''}`} />
+                  <span>{syncingBridge ? 'Sincronizando...' : 'Sincronizar com API de IAs'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={devAuthBypass || !systemStatus?.database.connected}
+                onClick={() => {
+                  setCreatedPlaintextKey(null);
+                  setNewKeyScopes(DEFAULT_AI_SCOPES);
+                  setNewKeyAutoPublish(true);
+                  setKeyModalOpen(true);
+                }}
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Nova credencial</span>
+              </button>
+            </div>
           </div>
+
+          <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#0F1623]">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Como conectar o ChatGPT (GPT Action) e outras IAs
+                </h4>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Importe o esquema OpenAPI abaixo nas Actions do seu ChatGPT personalizado e informe a credencial{' '}
+                  <code className="font-mono">ftia_...</code> como autenticação Bearer.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCopyOpenApi()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                {copiedOpenApi ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedOpenApi ? 'URL OpenAPI copiada' : 'Copiar URL OpenAPI'}</span>
+              </button>
+            </div>
+
+            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-800 break-all dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-200">
+              {openApiUrl}
+            </div>
+
+            <div className="mt-4 grid gap-3 text-xs text-slate-600 dark:text-slate-300 sm:grid-cols-2">
+              <div className="space-y-1">
+                <p className="font-medium text-slate-800 dark:text-slate-200">
+                  Leitura de contexto autorizado
+                </p>
+                <p>
+                  <code className="font-mono">GET /api/integrations/ai/context</code> — lista categorias e projetos disponíveis.
+                </p>
+                <p>
+                  <code className="font-mono">GET /api/integrations/ai/records</code> — consulta conversas, conhecimentos, decisões e documentos não restritos.
+                </p>
+              </div>
+              <div className="space-y-1">
+                <p className="font-medium text-slate-800 dark:text-slate-200">
+                  Escrita e atualização sem duplicidade
+                </p>
+                <p>
+                  <code className="font-mono">POST /api/integrations/ai/ingest</code> — cria ou atualiza (<code className="font-mono">operation: upsert</code>) registros ligados a categorias e projetos.
+                </p>
+                <p>
+                  <code className="font-mono">PATCH /api/integrations/ai/records/&#123;externalId&#125;</code> — atualiza registro existente mantendo rastreabilidade.
+                </p>
+              </div>
+            </div>
+          </section>
 
           {devAuthBypass ? (
             <EmptyState
@@ -747,6 +875,11 @@ export function AdminPage() {
                               </span>
                               {' · '}
                               <span>{k.scopes.join(', ')}</span>
+                              {k.auto_publish !== undefined && (
+                                <span className="ml-2 text-[11px] text-slate-400">
+                                  ({k.auto_publish ? 'publicação automática' : 'revisão manual'})
+                                </span>
+                              )}
                             </td>
                             <td className="px-4 py-3 text-xs">
                               {k.revoked_at ? (
@@ -810,7 +943,7 @@ export function AdminPage() {
                               </p>
                             </td>
                             <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
-                              <span>{item.target_kind}</span>
+                              <span>{TARGET_KIND_LABELS[item.target_kind] ?? item.target_kind}</span>
                               {' · '}
                               <code className="font-mono text-[11px]">{item.external_id}</code>
                             </td>
@@ -845,7 +978,7 @@ export function AdminPage() {
                               ) : (
                                 <span className="font-mono text-[11px] text-slate-400">
                                   {item.promoted_resource_id
-                                    ? shortHash(item.promoted_resource_id)
+                                    ? `${TARGET_KIND_LABELS[item.promoted_resource_type ?? ''] ?? item.promoted_resource_type ?? 'Item'} · ${shortHash(item.promoted_resource_id)}`
                                     : 'Encerrado'}
                                 </span>
                               )}
@@ -1361,6 +1494,21 @@ export function AdminPage() {
                   </label>
                 ))}
               </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-900/50">
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={newKeyAutoPublish}
+                  onChange={(e) => setNewKeyAutoPublish(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  Publicar automaticamente no arquivo (selado como{' '}
+                  <code className="font-mono">ai_generated</code> e validação pendente). Se desmarcado, os envios ficam em quarentena para aprovação manual.
+                </span>
+              </label>
             </div>
 
             <div className="flex justify-end gap-2 pt-2">

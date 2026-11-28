@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -20,7 +21,10 @@ import {
   signOutFirebase,
   subscribeAuthState,
 } from '../services/firebaseClient';
-import { ensureFirestoreUserProfile } from '../services/firestoreArchiveStore';
+import {
+  ensureFirestoreUserProfile,
+  syncFirestoreWithAiBridge,
+} from '../services/firestoreArchiveStore';
 import type { AuthenticatedUser, SystemStatus } from '../types/archive';
 
 interface AuthContextValue {
@@ -46,6 +50,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authChecked, setAuthChecked] = useState(false);
   const [verifyingSession, setVerifyingSession] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const verificationInFlightRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -62,33 +67,49 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const verifyBackendSession = useCallback(async (user: User | null) => {
     if (!user) {
+      verificationInFlightRef.current = null;
       setAuthUser(null);
       setVerifyingSession(false);
       setAuthChecked(true);
       return;
     }
 
-    setVerifyingSession(true);
-    setAuthError(null);
-    try {
-      const res = await apiRequest<{ user: AuthenticatedUser | null }>('/api/me', {
-        requireAuth: true,
-      });
-      setAuthUser(res.user);
-      if (res.user && isFirestoreModeClientEnabled()) {
-        await ensureFirestoreUserProfile();
-      }
-    } catch (err) {
-      setAuthUser(null);
-      if (err instanceof ApiError) {
-        setAuthError(err.message);
-      } else {
-        setAuthError('Não foi possível validar sua sessão no servidor.');
-      }
-    } finally {
-      setVerifyingSession(false);
-      setAuthChecked(true);
+    if (verificationInFlightRef.current?.uid === user.uid) {
+      return verificationInFlightRef.current.promise;
     }
+
+    const promise = (async () => {
+      setVerifyingSession(true);
+      setAuthError(null);
+      try {
+        const res = await apiRequest<{ user: AuthenticatedUser | null }>('/api/me', {
+          requireAuth: true,
+        });
+        setAuthUser(res.user);
+        if (res.user && isFirestoreModeClientEnabled()) {
+          await ensureFirestoreUserProfile();
+          void syncFirestoreWithAiBridge().catch((err) => {
+            console.warn('[AI Bridge Sync]', err);
+          });
+        }
+      } catch (err) {
+        setAuthUser(null);
+        if (err instanceof ApiError) {
+          setAuthError(err.message);
+        } else {
+          setAuthError('Não foi possível validar sua sessão no servidor.');
+        }
+      } finally {
+        if (verificationInFlightRef.current?.uid === user.uid) {
+          verificationInFlightRef.current = null;
+        }
+        setVerifyingSession(false);
+        setAuthChecked(true);
+      }
+    })();
+
+    verificationInFlightRef.current = { uid: user.uid, promise };
+    return promise;
   }, []);
 
   useEffect(() => {
@@ -111,6 +132,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       setVerifyingSession(true);
       const user = await signInWithGoogle();
+      setFirebaseUser(user);
       await verifyBackendSession(user);
     } catch (err) {
       setVerifyingSession(false);

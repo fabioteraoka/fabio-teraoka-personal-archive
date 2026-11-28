@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -40,6 +41,7 @@ import type {
 } from '../types/archive';
 import {
   firestoreDatabaseId,
+  getCurrentIdToken,
   getFirebaseAuthInstance,
   getFirestoreDb,
   handleFirestoreError,
@@ -495,6 +497,7 @@ function mapAiKey(id: string, d: Record<string, unknown>): AiIntegrationKey {
     source_app: (d.sourceApp as AiSourceApp) ?? 'custom',
     key_prefix: String(d.keyPrefix ?? ''),
     scopes: Array.isArray(d.scopes) ? (d.scopes as AiIngestionScope[]) : [],
+    auto_publish: d.autoPublish === undefined ? true : Boolean(d.autoPublish),
     last_used_at: null,
     expires_at: (d.expiresAt as string | null) ?? null,
     revoked_at: (d.revokedAt as string | null) ?? null,
@@ -913,6 +916,20 @@ export async function handleFirestoreApiRequest<T>(
     }
   }
 
+  if (pathname.startsWith('/api/categories/') && method === 'DELETE') {
+    const { db } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/categories/'.length);
+    try {
+      const existingSnap = await getDoc(doc(db, 'categories', id));
+      const catName = existingSnap.exists() ? String(existingSnap.data().name ?? id) : id;
+      await deleteDoc(doc(db, 'categories', id));
+      await addAuditEntry('category.delete', 'category', id, `Categoria "${catName}" excluída.`);
+      return { ok: true } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `categories/${id}`);
+    }
+  }
+
   // 5. Projetos
   if (pathname === '/api/projects' && method === 'GET') {
     const rows = await listOwnerCollection('projects');
@@ -977,6 +994,20 @@ export async function handleFirestoreApiRequest<T>(
       return { item: mapProject(id, snap.data() ?? {}) } as T;
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `projects/${id}`);
+    }
+  }
+
+  if (pathname.startsWith('/api/projects/') && method === 'DELETE') {
+    const { db } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/projects/'.length);
+    try {
+      const existingSnap = await getDoc(doc(db, 'projects', id));
+      const projTitle = existingSnap.exists() ? String(existingSnap.data().title ?? id) : id;
+      await deleteDoc(doc(db, 'projects', id));
+      await addAuditEntry('project.delete', 'project', id, `Projeto "${projTitle}" excluído.`);
+      return { ok: true } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `projects/${id}`);
     }
   }
 
@@ -1156,6 +1187,56 @@ export async function handleFirestoreApiRequest<T>(
     }
   }
 
+  if (pathname.startsWith('/api/documents/') && method === 'PUT') {
+    const { db } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/documents/'.length);
+    const title = String(bodyObj.title ?? '').trim();
+    const categoryId = (bodyObj.category_id as string | null) ?? null;
+    const projectId = (bodyObj.project_id as string | null) ?? null;
+    const { categoryName, projectTitle } = await resolveCategoryAndProjectNames(categoryId, projectId);
+    const content = (bodyObj.original_content as string | null) ?? null;
+    const nextHash = content ? await sha256Hex(content) : null;
+    const nextSize = content ? new TextEncoder().encode(content).byteLength : null;
+    try {
+      await updateDoc(doc(db, 'documents', id), {
+        categoryId,
+        categoryName,
+        projectId,
+        projectTitle,
+        title,
+        description: (bodyObj.description as string | null) ?? null,
+        documentType: String(bodyObj.document_type ?? 'manual'),
+        originalContent: content ? content.slice(0, 350000) : null,
+        fileSizeBytes: nextSize,
+        sha256Hash: nextHash,
+        summary: (bodyObj.summary as string | null) ?? null,
+        validationStatus: (bodyObj.validation_status as ValidationStatus) ?? 'validated',
+        privacyLevel: (bodyObj.privacy_level as PrivacyLevel) ?? 'private',
+        documentDate: (bodyObj.document_date as string | null) ?? new Date().toISOString().slice(0, 10),
+        updatedAt: serverTimestamp(),
+      });
+      await addAuditEntry('document.update', 'document', id, `Documento "${title}" atualizado.`);
+      const snap = await getDoc(doc(db, 'documents', id));
+      return { item: mapDocument(id, snap.data() ?? {}) } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `documents/${id}`);
+    }
+  }
+
+  if (pathname.startsWith('/api/documents/') && method === 'DELETE') {
+    const { db } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/documents/'.length);
+    try {
+      const existingSnap = await getDoc(doc(db, 'documents', id));
+      const docTitle = existingSnap.exists() ? String(existingSnap.data().title ?? id) : id;
+      await deleteDoc(doc(db, 'documents', id));
+      await addAuditEntry('document.delete', 'document', id, `Documento "${docTitle}" excluído.`);
+      return { ok: true } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `documents/${id}`);
+    }
+  }
+
   // 8. Conversas de IA
   if (pathname === '/api/conversations' && method === 'GET') {
     const rows = await listOwnerCollection('conversations');
@@ -1276,6 +1357,57 @@ export async function handleFirestoreApiRequest<T>(
     }
   }
 
+  if (pathname.startsWith('/api/conversations/') && method === 'PUT') {
+    const { db } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/conversations/'.length);
+    const title = String(bodyObj.title ?? '').trim();
+    const categoryId = (bodyObj.category_id as string | null) ?? null;
+    const projectId = (bodyObj.project_id as string | null) ?? null;
+    const { categoryName, projectTitle } = await resolveCategoryAndProjectNames(categoryId, projectId);
+    try {
+      await updateDoc(doc(db, 'conversations', id), {
+        categoryId,
+        categoryName,
+        projectId,
+        projectTitle,
+        aiProvider: String(bodyObj.ai_provider ?? 'chatgpt'),
+        title,
+        description: (bodyObj.description as string | null) ?? null,
+        summary: (bodyObj.summary as string | null) ?? null,
+        validationStatus: (bodyObj.validation_status as ValidationStatus) ?? 'validated',
+        privacyLevel: (bodyObj.privacy_level as PrivacyLevel) ?? 'private',
+        updatedAt: serverTimestamp(),
+      });
+      await addAuditEntry('conversation.update', 'conversation', id, `Conversa "${title}" atualizada.`);
+      const snap = await getDoc(doc(db, 'conversations', id));
+      return { item: mapConversation(id, snap.data() ?? {}) } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `conversations/${id}`);
+    }
+  }
+
+  if (pathname.startsWith('/api/conversations/') && method === 'DELETE') {
+    const { db, uid } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/conversations/'.length);
+    try {
+      const convSnap = await getDoc(doc(db, 'conversations', id));
+      const convTitle = convSnap.exists() ? String(convSnap.data().title ?? id) : id;
+      const msgSnap = await getDocs(
+        query(collection(db, 'conversations', id, 'messages'), where('ownerUid', '==', uid!))
+      );
+      const batch = writeBatch(db);
+      for (const m of msgSnap.docs) {
+        batch.delete(m.ref);
+      }
+      batch.delete(doc(db, 'conversations', id));
+      await batch.commit();
+      await addAuditEntry('conversation.delete', 'conversation', id, `Conversa "${convTitle}" excluída.`);
+      return { ok: true } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `conversations/${id}`);
+    }
+  }
+
   // 9. Conhecimentos
   if (pathname === '/api/knowledge' && method === 'GET') {
     const rows = await listOwnerCollection('knowledge_notes');
@@ -1352,6 +1484,20 @@ export async function handleFirestoreApiRequest<T>(
     }
   }
 
+  if (pathname.startsWith('/api/knowledge/') && method === 'DELETE') {
+    const { db } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/knowledge/'.length);
+    try {
+      const existingSnap = await getDoc(doc(db, 'knowledge_notes', id));
+      const noteTitle = existingSnap.exists() ? String(existingSnap.data().title ?? id) : id;
+      await deleteDoc(doc(db, 'knowledge_notes', id));
+      await addAuditEntry('knowledge.delete', 'knowledge_note', id, `Conhecimento "${noteTitle}" excluído.`);
+      return { ok: true } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `knowledge_notes/${id}`);
+    }
+  }
+
   // 10. Decisões
   if (pathname === '/api/decisions' && method === 'GET') {
     const rows = await listOwnerCollection('decisions');
@@ -1394,6 +1540,54 @@ export async function handleFirestoreApiRequest<T>(
       return { item: mapDecision(id, snap.data() ?? docData) } as T;
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `decisions/${id}`);
+    }
+  }
+
+  if (pathname.startsWith('/api/decisions/') && method === 'PUT') {
+    const { db } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/decisions/'.length);
+    const title = String(bodyObj.title ?? '').trim();
+    const categoryId = (bodyObj.category_id as string | null) ?? null;
+    const projectId = (bodyObj.project_id as string | null) ?? null;
+    const { categoryName, projectTitle } = await resolveCategoryAndProjectNames(categoryId, projectId);
+    try {
+      await updateDoc(doc(db, 'decisions', id), {
+        categoryId,
+        categoryName,
+        projectId,
+        projectTitle,
+        title,
+        description: (bodyObj.description as string | null) ?? null,
+        context: (bodyObj.context as string | null) ?? null,
+        decisionMade: String(bodyObj.decision_made ?? ''),
+        rationale: (bodyObj.rationale as string | null) ?? null,
+        decidedAt:
+          typeof bodyObj.decided_at === 'string' && bodyObj.decided_at.trim().length > 0
+            ? bodyObj.decided_at.trim()
+            : new Date().toISOString().slice(0, 10),
+        validationStatus: (bodyObj.validation_status as ValidationStatus) ?? 'validated',
+        privacyLevel: (bodyObj.privacy_level as PrivacyLevel) ?? 'private',
+        updatedAt: serverTimestamp(),
+      });
+      await addAuditEntry('decision.update', 'decision', id, `Decisão "${title}" atualizada.`);
+      const snap = await getDoc(doc(db, 'decisions', id));
+      return { item: mapDecision(id, snap.data() ?? {}) } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `decisions/${id}`);
+    }
+  }
+
+  if (pathname.startsWith('/api/decisions/') && method === 'DELETE') {
+    const { db } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/decisions/'.length);
+    try {
+      const existingSnap = await getDoc(doc(db, 'decisions', id));
+      const decTitle = existingSnap.exists() ? String(existingSnap.data().title ?? id) : id;
+      await deleteDoc(doc(db, 'decisions', id));
+      await addAuditEntry('decision.delete', 'decision', id, `Decisão "${decTitle}" excluída.`);
+      return { ok: true } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `decisions/${id}`);
     }
   }
 
@@ -1699,6 +1893,7 @@ export async function handleFirestoreApiRequest<T>(
       keyPrefix,
       keyHash,
       scopes: Array.isArray(bodyObj.scopes) ? bodyObj.scopes : ['ingest:knowledge'],
+      autoPublish: typeof bodyObj.auto_publish === 'boolean' ? bodyObj.auto_publish : true,
       revokedAt: null,
       expiresAt,
       createdAt: serverTimestamp(),
@@ -1707,6 +1902,7 @@ export async function handleFirestoreApiRequest<T>(
     try {
       await setDoc(doc(db, 'ai_keys', id), docData);
       await addAuditEntry('ai_key.create', 'ai_integration_key', id, `Chave "${name}" criada.`);
+      await syncFirestoreWithAiBridge();
       const snap = await getDoc(doc(db, 'ai_keys', id));
       return {
         credential: mapAiKey(id, snap.data() ?? docData),
@@ -1726,6 +1922,7 @@ export async function handleFirestoreApiRequest<T>(
         updatedAt: serverTimestamp(),
       });
       await addAuditEntry('ai_key.revoke', 'ai_integration_key', id, 'Credencial de IA revogada.');
+      await syncFirestoreWithAiBridge();
       return { ok: true } as T;
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `ai_keys/${id}`);
@@ -1733,6 +1930,7 @@ export async function handleFirestoreApiRequest<T>(
   }
 
   if (pathname === '/api/admin/ai-ingestion' && method === 'GET') {
+    await syncFirestoreWithAiBridge().catch(() => undefined);
     const rows = await listOwnerCollection('ai_ingestion_queue');
     return { items: sortByCreatedDesc(rows.map((r) => mapAiQueueItem(r.id, r.data))) } as T;
   }
@@ -1748,6 +1946,9 @@ export async function handleFirestoreApiRequest<T>(
     let promotedType: string | null = null;
     let promotedId: string | null = null;
     const nowIso = new Date().toISOString();
+    const rawCatId = (item.raw_content.category_id as string | null) ?? null;
+    const rawProjId = (item.raw_content.project_id as string | null) ?? null;
+    const { categoryName, projectTitle } = await resolveCategoryAndProjectNames(rawCatId, rawProjId);
 
     try {
       const batch = writeBatch(db);
@@ -1757,11 +1958,42 @@ export async function handleFirestoreApiRequest<T>(
         if (item.target_kind === 'knowledge_note') {
           batch.set(doc(db, 'knowledge_notes', promotedId), {
             ownerUid: uid!,
+            categoryId: rawCatId,
+            categoryName: categoryName ?? ((item.raw_content.category_name as string | null) ?? null),
+            projectId: rawProjId,
+            projectTitle: projectTitle ?? ((item.raw_content.project_title as string | null) ?? null),
             title: item.title,
-            originalContent: String(item.raw_content.content ?? ''),
-            summary: String(item.raw_content.summary ?? ''),
-            interpretation: null,
-            confirmedFact: null,
+            description: (item.raw_content.description as string | null) ?? null,
+            originalContent: (item.raw_content.content as string | null) ?? null,
+            summary: (item.raw_content.summary as string | null) ?? null,
+            interpretation: (item.raw_content.interpretation as string | null) ?? null,
+            confirmedFact: (item.raw_content.confirmed_fact as string | null) ?? null,
+            originType: 'ai_generated',
+            validationStatus: 'validated',
+            privacyLevel: 'private',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (item.target_kind === 'decision') {
+          batch.set(doc(db, 'decisions', promotedId), {
+            ownerUid: uid!,
+            categoryId: rawCatId,
+            categoryName: categoryName ?? ((item.raw_content.category_name as string | null) ?? null),
+            projectId: rawProjId,
+            projectTitle: projectTitle ?? ((item.raw_content.project_title as string | null) ?? null),
+            sourceId: null,
+            title: item.title,
+            description: (item.raw_content.description as string | null) ?? null,
+            context: (item.raw_content.context as string | null) ?? null,
+            decisionMade: String(
+              item.raw_content.decision_made ??
+                item.raw_content.content ??
+                item.raw_content.summary ??
+                item.title
+            ),
+            rationale: (item.raw_content.rationale as string | null) ?? null,
+            decidedAt:
+              (item.raw_content.decided_at as string | null) ?? item.captured_at.slice(0, 10),
             originType: 'ai_generated',
             validationStatus: 'validated',
             privacyLevel: 'private',
@@ -1769,30 +2001,70 @@ export async function handleFirestoreApiRequest<T>(
             updatedAt: serverTimestamp(),
           });
         } else if (item.target_kind === 'document') {
+          const docContent = (item.raw_content.content as string | null) ?? null;
           batch.set(doc(db, 'documents', promotedId), {
             ownerUid: uid!,
+            categoryId: rawCatId,
+            categoryName: categoryName ?? ((item.raw_content.category_name as string | null) ?? null),
+            projectId: rawProjId,
+            projectTitle: projectTitle ?? ((item.raw_content.project_title as string | null) ?? null),
             title: item.title,
-            documentType: `ai_${item.source_app}`,
-            originalContent: String(item.raw_content.content ?? ''),
-            summary: String(item.raw_content.summary ?? ''),
+            description: (item.raw_content.description as string | null) ?? null,
+            documentType: String(item.raw_content.document_type ?? `ai_${item.source_app}`),
+            originalContent: docContent,
+            fileSizeBytes: docContent ? new TextEncoder().encode(docContent).byteLength : null,
+            sha256Hash: docContent ? await sha256Hex(docContent) : null,
+            summary: (item.raw_content.summary as string | null) ?? null,
             originType: 'ai_generated',
             validationStatus: 'validated',
             privacyLevel: 'private',
+            documentDate:
+              (item.raw_content.document_date as string | null) ?? item.captured_at.slice(0, 10),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
         } else {
+          const rawMsgs = Array.isArray(item.raw_content.messages)
+            ? (item.raw_content.messages as Array<{
+                role?: string;
+                author_name?: string | null;
+                content?: string;
+              }>)
+            : [];
           batch.set(doc(db, 'conversations', promotedId), {
             ownerUid: uid!,
+            categoryId: rawCatId,
+            categoryName: categoryName ?? ((item.raw_content.category_name as string | null) ?? null),
+            projectId: rawProjId,
+            projectTitle: projectTitle ?? ((item.raw_content.project_title as string | null) ?? null),
             aiProvider: item.source_app,
             title: item.title,
-            summary: String(item.raw_content.summary ?? ''),
+            description: (item.raw_content.description as string | null) ?? null,
+            summary: (item.raw_content.summary as string | null) ?? null,
             originType: 'ai_generated',
             validationStatus: 'validated',
             privacyLevel: 'private',
-            messageCount: 0,
+            conversationStartedAt: item.captured_at,
+            messageCount: rawMsgs.length,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
+          });
+          rawMsgs.forEach((m, idx) => {
+            const msgId = createDocId();
+            batch.set(doc(db, 'conversations', promotedId!, 'messages', msgId), {
+              ownerUid: uid!,
+              conversationId: promotedId!,
+              sequenceOrder: idx + 1,
+              role:
+                m.role === 'assistant' || m.role === 'system' || m.role === 'tool'
+                  ? m.role
+                  : 'user',
+              authorName: m.author_name ?? null,
+              content: String(m.content ?? '').slice(0, 200000),
+              messageTimestamp: null,
+              originType: 'ai_generated',
+              createdAt: serverTimestamp(),
+            });
           });
         }
       }
@@ -1812,6 +2084,7 @@ export async function handleFirestoreApiRequest<T>(
         id,
         `Item de quarentena "${item.title}" ${decision === 'approve' ? 'aprovado' : 'rejeitado'}.`
       );
+      await syncFirestoreWithAiBridge().catch(() => undefined);
       return { ok: true } as T;
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `ai_ingestion_queue/${id}`);
@@ -1932,3 +2205,555 @@ export async function handleFirestoreApiRequest<T>(
 
   throw new Error(`Operação não suportada no modo Firestore: ${method} ${pathname}`);
 }
+
+let inFlightBridgeSync: Promise<{ importedCount: number; syncedAt: string }> | null = null;
+
+export async function syncFirestoreWithAiBridge(): Promise<{
+  importedCount: number;
+  syncedAt: string;
+}> {
+  if (inFlightBridgeSync) {
+    return inFlightBridgeSync;
+  }
+
+  inFlightBridgeSync = (async () => {
+    const db = getFirestoreDb();
+    const user = getFirebaseAuthInstance()?.currentUser ?? null;
+    if (!db || !user) {
+      return { importedCount: 0, syncedAt: new Date().toISOString() };
+    }
+
+    const token = await getCurrentIdToken();
+    if (!token) {
+      return { importedCount: 0, syncedAt: new Date().toISOString() };
+    }
+
+    const [keysRows, catRows, projRows, convRows, noteRows, decRows, docRows, queueRows] =
+      await Promise.all([
+        listOwnerCollection('ai_keys'),
+        listOwnerCollection('categories'),
+        listOwnerCollection('projects'),
+        listOwnerCollection('conversations'),
+        listOwnerCollection('knowledge_notes'),
+        listOwnerCollection('decisions'),
+        listOwnerCollection('documents'),
+        listOwnerCollection('ai_ingestion_queue'),
+      ]);
+
+    const keysPayload = keysRows.map((r) => ({
+      id: r.id,
+      name: String(r.data.name ?? ''),
+      source_app: (r.data.sourceApp as AiSourceApp) ?? 'custom',
+      key_prefix: String(r.data.keyPrefix ?? ''),
+      key_hash: String(r.data.keyHash ?? ''),
+      scopes: Array.isArray(r.data.scopes) ? (r.data.scopes as AiIngestionScope[]) : ['ingest:knowledge'],
+      auto_publish: r.data.autoPublish === undefined ? true : Boolean(r.data.autoPublish),
+      expires_at: (r.data.expiresAt as string | null) ?? null,
+      revoked_at: (r.data.revokedAt as string | null) ?? null,
+      created_at: toIso(r.data.createdAt),
+    }));
+
+    const categoriesPayload = catRows.map((r) => {
+      const c = mapCategory(r.id, r.data);
+      return {
+        id: c.id,
+        code: c.code,
+        name: c.name,
+        slug: c.slug,
+        description: c.description,
+        is_archived: c.is_archived,
+      };
+    });
+
+    const projectsPayload = projRows.map((r) => {
+      const p = mapProject(r.id, r.data);
+      return {
+        id: p.id,
+        title: p.title,
+        status: p.status,
+        category_id: p.category_id,
+        category_name: p.category_name ?? null,
+        description: p.description,
+      };
+    });
+
+    const recordsPayload = [
+      ...convRows.map((r) => {
+        const c = mapConversation(r.id, r.data);
+        return {
+          id: c.id,
+          record_type: 'conversation' as const,
+          external_id: null,
+          title: c.title,
+          summary: c.summary,
+          excerpt: c.summary || c.description,
+          category_id: c.category_id,
+          category_name: c.category_name ?? null,
+          project_id: c.project_id,
+          project_title: c.project_title ?? null,
+          origin_type: c.origin_type,
+          validation_status: c.validation_status,
+          privacy_level: c.privacy_level,
+          source_app: c.ai_provider,
+          updated_at: c.updated_at,
+          created_at: c.created_at,
+        };
+      }),
+      ...noteRows.map((r) => {
+        const n = mapKnowledge(r.id, r.data);
+        return {
+          id: n.id,
+          record_type: 'knowledge_note' as const,
+          external_id: null,
+          title: n.title,
+          summary: n.summary,
+          excerpt: n.confirmed_fact || n.summary || n.interpretation || n.description,
+          category_id: n.category_id,
+          category_name: n.category_name ?? null,
+          project_id: n.project_id,
+          project_title: n.project_title ?? null,
+          origin_type: n.origin_type,
+          validation_status: n.validation_status,
+          privacy_level: n.privacy_level,
+          source_app: null,
+          updated_at: n.updated_at,
+          created_at: n.created_at,
+        };
+      }),
+      ...decRows.map((r) => {
+        const dc = mapDecision(r.id, r.data);
+        return {
+          id: dc.id,
+          record_type: 'decision' as const,
+          external_id: null,
+          title: dc.title,
+          summary: dc.decision_made,
+          excerpt: dc.decision_made,
+          category_id: dc.category_id,
+          category_name: dc.category_name ?? null,
+          project_id: dc.project_id,
+          project_title: dc.project_title ?? null,
+          origin_type: dc.origin_type,
+          validation_status: dc.validation_status,
+          privacy_level: dc.privacy_level,
+          source_app: null,
+          updated_at: dc.updated_at,
+          created_at: dc.created_at,
+        };
+      }),
+      ...docRows.map((r) => {
+        const d = mapDocument(r.id, r.data);
+        return {
+          id: d.id,
+          record_type: 'document' as const,
+          external_id: null,
+          title: d.title,
+          summary: d.summary,
+          excerpt: d.summary || d.description || d.original_content?.slice(0, 260) || null,
+          category_id: d.category_id,
+          category_name: d.category_name ?? null,
+          project_id: d.project_id,
+          project_title: d.project_title ?? null,
+          origin_type: d.origin_type,
+          validation_status: d.validation_status,
+          privacy_level: d.privacy_level,
+          source_app: null,
+          updated_at: d.updated_at,
+          created_at: d.created_at,
+        };
+      }),
+    ].filter((rec) => rec.privacy_level !== 'restricted');
+
+    const syncRes = await fetch('/api/admin/ai-bridge/sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        keys: keysPayload,
+        categories: categoriesPayload,
+        projects: projectsPayload,
+        records: recordsPayload,
+      }),
+    });
+
+    if (!syncRes.ok) {
+      throw new Error(`Falha ao sincronizar bridge de IA (${syncRes.status}).`);
+    }
+
+    const syncJson = (await syncRes.json()) as {
+      syncedAt: string;
+      pendingItems: Array<{
+        id: string;
+        integration_key_id: string;
+        source_app: AiSourceApp;
+        external_id: string;
+        idempotency_key: string | null;
+        target_kind: 'conversation' | 'knowledge_note' | 'decision' | 'document';
+        operation: 'create' | 'update';
+        auto_publish: boolean;
+        title: string;
+        category_id: string | null;
+        category_name: string | null;
+        project_id: string | null;
+        project_title: string | null;
+        privacy_level: PrivacyLevel;
+        raw_content: Record<string, unknown>;
+        payload_sha256: string;
+        review_status: 'pending_review' | 'approved' | 'rejected';
+        captured_at: string;
+      }>;
+    };
+
+    const acks: Array<{
+      id: string;
+      promoted_resource_type: string | null;
+      promoted_resource_id: string | null;
+      review_status: 'pending_review' | 'approved' | 'rejected';
+      synced_at: string;
+    }> = [];
+
+    for (const pending of syncJson.pendingItems) {
+      const existingQueue = queueRows.find(
+        (q) =>
+          q.data.sourceApp === pending.source_app && q.data.externalId === pending.external_id
+      );
+
+      if (
+        existingQueue &&
+        existingQueue.data.payloadSha256 === pending.payload_sha256 &&
+        existingQueue.data.promotedResourceId
+      ) {
+        acks.push({
+          id: pending.id,
+          promoted_resource_type:
+            (existingQueue.data.promotedResourceType as string | null) ?? null,
+          promoted_resource_id:
+            (existingQueue.data.promotedResourceId as string | null) ?? null,
+          review_status:
+            (existingQueue.data.reviewStatus as 'pending_review' | 'approved' | 'rejected') ??
+            'approved',
+          synced_at: new Date().toISOString(),
+        });
+        continue;
+      }
+
+      const raw = pending.raw_content as {
+        description?: string | null;
+        summary?: string | null;
+        content?: string | null;
+        interpretation?: string | null;
+        confirmed_fact?: string | null;
+        decision_made?: string | null;
+        context?: string | null;
+        rationale?: string | null;
+        decided_at?: string | null;
+        document_type?: string | null;
+        document_date?: string | null;
+        messages?: Array<{
+          role?: string;
+          author_name?: string | null;
+          content?: string;
+          timestamp?: string | null;
+        }>;
+      };
+
+      const { categoryName, projectTitle } = await resolveCategoryAndProjectNames(
+        pending.category_id,
+        pending.project_id
+      );
+      const resolvedCatName = categoryName ?? pending.category_name ?? null;
+      const resolvedProjTitle = projectTitle ?? pending.project_title ?? null;
+
+      const queueDocId = existingQueue?.id ?? pending.id;
+      let promotedType: string | null =
+        (existingQueue?.data.promotedResourceType as string | null) ?? null;
+      let promotedId: string | null =
+        (existingQueue?.data.promotedResourceId as string | null) ?? null;
+      let finalReviewStatus: 'pending_review' | 'approved' = pending.auto_publish
+        ? 'approved'
+        : 'pending_review';
+
+      const batch = writeBatch(db);
+      const nowIso = new Date().toISOString();
+
+      if (pending.auto_publish) {
+        promotedType = pending.target_kind;
+        const isExistingTarget = Boolean(promotedId);
+        if (!promotedId) {
+          promotedId = createDocId();
+        }
+
+        if (pending.target_kind === 'conversation') {
+          const msgs = Array.isArray(raw.messages) ? raw.messages : [];
+          const convRef = doc(db, 'conversations', promotedId);
+          if (isExistingTarget) {
+            batch.update(convRef, {
+              categoryId: pending.category_id,
+              categoryName: resolvedCatName,
+              projectId: pending.project_id,
+              projectTitle: resolvedProjTitle,
+              aiProvider: pending.source_app,
+              title: pending.title,
+              description: raw.description ?? `Sincronizado via ${pending.source_app}`,
+              summary: raw.summary ?? null,
+              validationStatus: 'pending',
+              privacyLevel: pending.privacy_level,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(convRef, {
+              ownerUid: user.uid,
+              sourceId: null,
+              categoryId: pending.category_id,
+              categoryName: resolvedCatName,
+              projectId: pending.project_id,
+              projectTitle: resolvedProjTitle,
+              aiProvider: pending.source_app,
+              title: pending.title,
+              description: raw.description ?? `Sincronizado via ${pending.source_app}`,
+              summary: raw.summary ?? null,
+              originType: 'ai_generated',
+              validationStatus: 'pending',
+              privacyLevel: pending.privacy_level,
+              conversationStartedAt: pending.captured_at,
+              messageCount: msgs.length || (raw.content ? 1 : 0),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            const normalizedMsgs =
+              msgs.length > 0
+                ? msgs
+                : raw.content
+                  ? [{ role: 'assistant', content: raw.content, author_name: pending.source_app }]
+                  : [];
+            normalizedMsgs.forEach((m, idx) => {
+              const msgId = createDocId();
+              batch.set(doc(db, 'conversations', promotedId!, 'messages', msgId), {
+                ownerUid: user.uid,
+                conversationId: promotedId!,
+                sequenceOrder: idx + 1,
+                role:
+                  m.role === 'assistant' || m.role === 'system' || m.role === 'tool'
+                    ? m.role
+                    : 'user',
+                authorName: m.author_name ?? null,
+                content: String(m.content ?? '').slice(0, 200000),
+                messageTimestamp: m.timestamp ?? pending.captured_at,
+                originType: 'ai_generated',
+                createdAt: serverTimestamp(),
+              });
+            });
+          }
+        } else if (pending.target_kind === 'knowledge_note') {
+          const noteRef = doc(db, 'knowledge_notes', promotedId);
+          if (isExistingTarget) {
+            batch.update(noteRef, {
+              categoryId: pending.category_id,
+              categoryName: resolvedCatName,
+              projectId: pending.project_id,
+              projectTitle: resolvedProjTitle,
+              title: pending.title,
+              description: raw.description ?? `Sincronizado via ${pending.source_app}`,
+              originalContent: raw.content ?? null,
+              summary: raw.summary ?? null,
+              interpretation: raw.interpretation ?? null,
+              confirmedFact: raw.confirmed_fact ?? null,
+              validationStatus: 'pending',
+              privacyLevel: pending.privacy_level,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(noteRef, {
+              ownerUid: user.uid,
+              categoryId: pending.category_id,
+              categoryName: resolvedCatName,
+              projectId: pending.project_id,
+              projectTitle: resolvedProjTitle,
+              sourceId: null,
+              sourceTitle: null,
+              sourceConversationId: null,
+              sourceDocumentId: null,
+              title: pending.title,
+              description: raw.description ?? `Sincronizado via ${pending.source_app}`,
+              originalContent: raw.content ?? null,
+              summary: raw.summary ?? null,
+              interpretation: raw.interpretation ?? null,
+              confirmedFact: raw.confirmed_fact ?? null,
+              originType: 'ai_generated',
+              validationStatus: 'pending',
+              privacyLevel: pending.privacy_level,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } else if (pending.target_kind === 'decision') {
+          const decRef = doc(db, 'decisions', promotedId);
+          if (isExistingTarget) {
+            batch.update(decRef, {
+              categoryId: pending.category_id,
+              categoryName: resolvedCatName,
+              projectId: pending.project_id,
+              projectTitle: resolvedProjTitle,
+              title: pending.title,
+              description: raw.description ?? `Sincronizado via ${pending.source_app}`,
+              context: raw.context ?? null,
+              decisionMade: String(raw.decision_made ?? raw.content ?? raw.summary ?? pending.title),
+              rationale: raw.rationale ?? null,
+              decidedAt: raw.decided_at ?? pending.captured_at.slice(0, 10),
+              validationStatus: 'pending',
+              privacyLevel: pending.privacy_level,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(decRef, {
+              ownerUid: user.uid,
+              categoryId: pending.category_id,
+              categoryName: resolvedCatName,
+              projectId: pending.project_id,
+              projectTitle: resolvedProjTitle,
+              sourceId: null,
+              title: pending.title,
+              description: raw.description ?? `Sincronizado via ${pending.source_app}`,
+              context: raw.context ?? null,
+              decisionMade: String(raw.decision_made ?? raw.content ?? raw.summary ?? pending.title),
+              rationale: raw.rationale ?? null,
+              decidedAt: raw.decided_at ?? pending.captured_at.slice(0, 10),
+              originType: 'ai_generated',
+              validationStatus: 'pending',
+              privacyLevel: pending.privacy_level,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } else {
+          const docRef = doc(db, 'documents', promotedId);
+          const docContent = raw.content ?? null;
+          const docHash = docContent ? await sha256Hex(docContent) : null;
+          const docSize = docContent ? new TextEncoder().encode(docContent).byteLength : null;
+          if (isExistingTarget) {
+            batch.update(docRef, {
+              categoryId: pending.category_id,
+              categoryName: resolvedCatName,
+              projectId: pending.project_id,
+              projectTitle: resolvedProjTitle,
+              title: pending.title,
+              description: raw.description ?? `Sincronizado via ${pending.source_app}`,
+              documentType: raw.document_type ?? `ai_${pending.source_app}`,
+              originalContent: docContent,
+              fileSizeBytes: docSize,
+              sha256Hash: docHash,
+              summary: raw.summary ?? null,
+              validationStatus: 'pending',
+              privacyLevel: pending.privacy_level,
+              documentDate: raw.document_date ?? pending.captured_at.slice(0, 10),
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(docRef, {
+              ownerUid: user.uid,
+              sourceId: null,
+              categoryId: pending.category_id,
+              categoryName: resolvedCatName,
+              projectId: pending.project_id,
+              projectTitle: resolvedProjTitle,
+              title: pending.title,
+              description: raw.description ?? `Sincronizado via ${pending.source_app}`,
+              documentType: raw.document_type ?? `ai_${pending.source_app}`,
+              originalFilename: null,
+              mimeType: null,
+              fileSizeBytes: docSize,
+              sha256Hash: docHash,
+              originalContent: docContent,
+              summary: raw.summary ?? null,
+              originType: 'ai_generated',
+              validationStatus: 'pending',
+              privacyLevel: pending.privacy_level,
+              documentDate: raw.document_date ?? pending.captured_at.slice(0, 10),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      } else {
+        finalReviewStatus = 'pending_review';
+      }
+
+      const queueRef = doc(db, 'ai_ingestion_queue', queueDocId);
+      const rawText = JSON.stringify(pending.raw_content).slice(0, 195000);
+      if (existingQueue) {
+        batch.update(queueRef, {
+          title: pending.title,
+          rawContentText: rawText,
+          payloadSha256: pending.payload_sha256,
+          reviewStatus: finalReviewStatus,
+          promotedResourceType: promotedType,
+          promotedResourceId: promotedId,
+          reviewNotes: pending.auto_publish
+            ? `Sincronizado automaticamente da integração (${pending.source_app}).`
+            : null,
+          reviewedAt: pending.auto_publish ? nowIso : null,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(queueRef, {
+          ownerUid: user.uid,
+          integrationKeyId: pending.integration_key_id,
+          sourceApp: pending.source_app,
+          externalId: pending.external_id,
+          idempotencyKey: pending.idempotency_key,
+          targetKind: pending.target_kind,
+          title: pending.title,
+          rawContentText: rawText,
+          payloadSha256: pending.payload_sha256,
+          reviewStatus: finalReviewStatus,
+          originType: 'ai_generated',
+          promotedResourceType: promotedType,
+          promotedResourceId: promotedId,
+          reviewNotes: pending.auto_publish
+            ? `Publicado automaticamente com selo ai_generated (${pending.source_app}).`
+            : null,
+          capturedAt: pending.captured_at,
+          reviewedAt: pending.auto_publish ? nowIso : null,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      await addAuditEntry(
+        pending.operation === 'update' ? 'ai_ingestion.updated' : 'ai_ingestion.synced',
+        'ai_ingestion_queue',
+        queueDocId,
+        `Registro "${pending.title}" (${pending.source_app}:${pending.external_id}) sincronizado no Firestore.`
+      );
+
+      acks.push({
+        id: pending.id,
+        promoted_resource_type: promotedType,
+        promoted_resource_id: promotedId,
+        review_status: finalReviewStatus,
+        synced_at: new Date().toISOString(),
+      });
+    }
+
+    if (acks.length > 0) {
+      await fetch('/api/admin/ai-bridge/ack', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ acks }),
+      });
+    }
+
+    return { importedCount: acks.length, syncedAt: syncJson.syncedAt };
+  })().finally(() => {
+    inFlightBridgeSync = null;
+  });
+
+  return inFlightBridgeSync;
+}
+
