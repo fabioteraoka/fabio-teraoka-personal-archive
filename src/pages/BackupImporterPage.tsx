@@ -52,6 +52,7 @@ interface UploadSessionResponse {
   committedBytes: number;
   completed: boolean;
   verified: boolean;
+  uploadSessionExpired?: boolean;
   chunkSizeRecommendedBytes: number;
 }
 
@@ -78,7 +79,7 @@ interface ExtractSummaryResponse {
   };
   securityIgnoredFiles: Array<{ path: string; reason: string }>;
   unrecognizedFiles: string[];
-  skippedFiles: Array<{ path: string; reason: string }>;
+  skippedFiles: string[];
   warnings: string[];
   errors: Array<{ itemKey: string; message: string }>;
 }
@@ -331,10 +332,17 @@ export function BackupImporterPage() {
             `/api/backup-imports/sessions/${activeBatch.upload_session_id}`
           );
           if (existingSession.zipSha256 === preAnalysis.zipSha256) {
-            session = existingSession;
+            if (existingSession.uploadSessionExpired && !existingSession.verified && !existingSession.completed) {
+              session = await apiRequest<UploadSessionResponse>(
+                `/api/backup-imports/sessions/${existingSession.sessionId}/recover-upload`,
+                { method: 'POST' }
+              );
+            } else {
+              session = existingSession;
+            }
           }
         } catch {
-          // Sessão antiga expirada na memória do servidor; abrir nova sessão mantendo batchId e completedExternalKeys
+          // Sessão ausente no servidor; criar nova sessão preservando batchId e completedExternalKeys
           session = null;
         }
       }
@@ -362,13 +370,16 @@ export function BackupImporterPage() {
         });
       }
 
+      let activeSession: UploadSessionResponse = session;
+
       // 2. Upload em blocos de 4 MiB retomável
-      const chunkSize = session.chunkSizeRecommendedBytes || 4 * 1024 * 1024;
-      let offset = session.committedBytes;
+      const chunkSize = activeSession.chunkSizeRecommendedBytes || 4 * 1024 * 1024;
+      let offset = activeSession.committedBytes;
+      let rotatedOnce = false;
       setUploadProgress({ done: offset, total: selectedFile.size });
 
-      if (!session.verified) {
-        if (!session.completed) {
+      if (!activeSession.verified) {
+        if (!activeSession.completed) {
           setStageLabel('Enviando ZIP original em chunks para o Google Cloud Storage privado...');
           while (offset < selectedFile.size) {
             if (pauseRequestedRef.current) {
@@ -387,7 +398,7 @@ export function BackupImporterPage() {
             const end = Math.min(selectedFile.size, offset + chunkSize);
             const slice = selectedFile.slice(offset, end);
             const currentToken = (await getCurrentIdToken()) ?? token;
-            const res = await fetch(`/api/backup-imports/sessions/${session.sessionId}/chunk`, {
+            const res = await fetch(`/api/backup-imports/sessions/${activeSession.sessionId}/chunk`, {
               method: 'PUT',
               headers: {
                 Authorization: `Bearer ${currentToken}`,
@@ -396,6 +407,18 @@ export function BackupImporterPage() {
               },
               body: slice,
             });
+
+            if (res.status === 410 && !rotatedOnce) {
+              rotatedOnce = true;
+              const recovered: UploadSessionResponse = await apiRequest<UploadSessionResponse>(
+                `/api/backup-imports/sessions/${activeSession.sessionId}/recover-upload`,
+                { method: 'POST' }
+              );
+              activeSession = recovered;
+              offset = recovered.committedBytes;
+              setUploadProgress({ done: offset, total: selectedFile.size });
+              continue;
+            }
 
             if (!res.ok) {
               const errJson = (await res.json().catch(() => ({}))) as { message?: string };
@@ -425,7 +448,7 @@ export function BackupImporterPage() {
           verified: boolean;
           objectKey: string;
           verifiedObject: { verifiedAt?: string | null } | null;
-        }>(`/api/backup-imports/sessions/${session.sessionId}/complete`, {
+        }>(`/api/backup-imports/sessions/${activeSession.sessionId}/complete`, {
           method: 'POST',
         });
 
@@ -442,7 +465,7 @@ export function BackupImporterPage() {
       // 3. Extração por Range no servidor a partir do objeto GCS verificado
       setStageLabel('Extraindo e normalizando conteúdo diretamente do ZIP privado no GCS...');
       const extracted = await apiRequest<ExtractSummaryResponse>(
-        `/api/backup-imports/sessions/${session.sessionId}/extract`,
+        `/api/backup-imports/sessions/${activeSession.sessionId}/extract`,
         {
           method: 'POST',
           body: JSON.stringify({
@@ -497,7 +520,7 @@ export function BackupImporterPage() {
             total: number;
             hasMore: boolean;
           }>(
-            `/api/backup-imports/sessions/${session!.sessionId}/items?kind=${kind}&offset=${kindOffset}&limit=${sliceLimit}`
+            `/api/backup-imports/sessions/${activeSession.sessionId}/items?kind=${kind}&offset=${kindOffset}&limit=${sliceLimit}`
           );
 
           if (sliceRes.items.length === 0) break;

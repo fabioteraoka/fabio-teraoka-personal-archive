@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "node --input-type=module -e \"import { rmSync } from 'node:fs'; for (const target of ['dist', 'server.js']) rmSync(target, { recursive: true, force: true });\"",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/unit/*.test.ts tests/integration/*.test.ts"
+    "test": "tsx --test tests/unit/*.test.ts tests/integration/*.test.ts",
+    "validate:backups": "tsx scripts/validate-real-backups.ts"
   },
   "dependencies": {
     "@google-cloud/storage": "^9.0.0",

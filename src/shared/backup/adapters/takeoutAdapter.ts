@@ -28,8 +28,9 @@ function getBasename(p: string): string {
 function isGeminiPath(entryPath: string): boolean {
   const lower = entryPath.toLowerCase();
   return (
-    /(^|\/)(gemini|gemini apps|bard)(\/|$)/i.test(lower) ||
+    /(^|\/)(gemini|gemini apps|apps do gemini|bard)(\/|$)/i.test(lower) ||
     /minha atividade\/gemini/i.test(lower) ||
+    /minha atividade\/apps do gemini/i.test(lower) ||
     /my activity\/gemini/i.test(lower) ||
     /gemini.*(activity|atividade|conversation|chat)/i.test(lower)
   );
@@ -40,25 +41,37 @@ function parseNotebookPath(entryPath: string): {
   notebookKey: string;
   notebookTitle: string;
   subPath: string;
+  folderPath: string;
 } | null {
   const parts = entryPath.split('/').filter(Boolean);
   const nlmIdx = parts.findIndex((p) => p.toLowerCase() === 'notebooklm');
   if (nlmIdx === -1) return null;
 
-  const rest = parts.slice(nlmIdx + 1);
+  let rest = parts.slice(nlmIdx + 1);
   if (rest.length === 0) return null;
 
-  // Caso Takeout/NotebookLM/<Notebook Folder>/... ou Takeout/NotebookLM/<Notebook>.json
+  let prefixDepth = nlmIdx + 2;
+  if (
+    rest.length >= 2 &&
+    (rest[0].toLowerCase() === 'notebooks' || rest[0].toLowerCase() === 'cadernos')
+  ) {
+    rest = rest.slice(1);
+    prefixDepth += 1;
+  }
+
+  // Caso Takeout/NotebookLM/<Notebook Folder>/... ou Takeout/NotebookLM/Notebooks/<Notebook Folder>/...
   const folderOrFile = rest[0];
   const notebookTitle = folderOrFile.replace(/\.(json|html|htm|txt|md)$/i, '').trim() || 'Caderno NotebookLM';
   const notebookKey = rest.length === 1 ? notebookTitle.toLowerCase() : folderOrFile.toLowerCase();
   const subPath = rest.length > 1 ? rest.slice(1).join('/') : folderOrFile;
+  const folderPath = parts.slice(0, Math.min(parts.length, prefixDepth)).join('/');
 
   return {
     isNotebookLm: true,
     notebookKey,
     notebookTitle,
     subPath,
+    folderPath,
   };
 }
 
@@ -450,12 +463,17 @@ export const takeoutAdapter: BackupPlatformAdapter = {
     const warnings: string[] = [];
     const errors: Array<{ itemKey: string; message: string }> = [];
 
-    const ensureNotebook = (key: string, title: string, entryPath: string): NormalizedNotebook => {
+    const ensureNotebook = (
+      key: string,
+      title: string,
+      entryPath: string,
+      resolvedFolderPath?: string
+    ): NormalizedNotebook => {
       let nb = notebooksMap.get(key);
       if (!nb) {
         const parts = entryPath.split('/');
         const nlmIdx = parts.findIndex((p) => p.toLowerCase() === 'notebooklm');
-        const folderPath = nlmIdx >= 0 ? parts.slice(0, nlmIdx + 2).join('/') : entryPath;
+        const folderPath = resolvedFolderPath || (nlmIdx >= 0 ? parts.slice(0, nlmIdx + 2).join('/') : entryPath);
         nb = {
           externalNotebookId: makeDeterministicId('nlm_nb', key),
           sourcePlatform: 'notebooklm',
@@ -494,7 +512,7 @@ export const takeoutAdapter: BackupPlatformAdapter = {
       // 1. NotebookLM (origem própria — nunca classificar como conversa!)
       const nlm = parseNotebookPath(entry.path);
       if (nlm) {
-        const nb = ensureNotebook(nlm.notebookKey, nlm.notebookTitle, entry.path);
+        const nb = ensureNotebook(nlm.notebookKey, nlm.notebookTitle, entry.path, nlm.folderPath);
         const mimeType = guessMimeTypeFromPath(entry.path);
         const base = getBasename(entry.path);
         const isText = isTextExtractableExtension(entry.path);

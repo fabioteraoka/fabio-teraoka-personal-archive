@@ -321,6 +321,32 @@
       },
       "required": ["ownerUid", "batchId", "zipSha256", "externalId", "sourcePlatform", "filename", "mimeType", "storageObjectKey", "createdAt"]
     },
+    "BackupUploadSession": {
+      "title": "BackupUploadSession",
+      "description": "Sessão persistente de upload retomável e resumo de extração de backup ZIP de IA no GCS.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "originalFilename": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "expectedSizeBytes": { "type": "integer" },
+        "zipSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "originSelection": { "type": "string", "enum": ["auto", "chatgpt", "grok", "google_takeout", "claude"] },
+        "objectKey": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "uploadUriEncrypted": { "type": "string", "minLength": 10, "maxLength": 4000 },
+        "uploadUriSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "committedBytes": { "type": "integer" },
+        "completed": { "type": "boolean" },
+        "verified": { "type": "boolean" },
+        "uploadSessionExpired": { "type": "boolean" },
+        "verifiedObject": { "type": "object" },
+        "extractedSummary": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "originalFilename", "mimeType", "expectedSizeBytes", "zipSha256", "originSelection", "objectKey", "uploadUriEncrypted", "uploadUriSha256", "committedBytes", "completed", "verified", "uploadSessionExpired", "createdAt", "updatedAt"]
+    },
     "KnowledgeNote": {
       "title": "KnowledgeNote",
       "description": "Nota de conhecimento separando conteúdo original, resumo, interpretação e fato confirmado.",
@@ -572,6 +598,10 @@
     "/backup_import_batches/{batchId}": {
       "schema": { "$ref": "#/entities/BackupImportBatch" },
       "description": "Estado persistente e retomável de lotes de importação de backups de IAs."
+    },
+    "/backup_import_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/BackupUploadSession" },
+      "description": "Sessões persistentes de upload retomável para GCS com URI cifrada (AES-256-GCM)."
     },
     "/backup_attachments/{attachmentId}": {
       "schema": { "$ref": "#/entities/BackupAttachment" },

@@ -638,6 +638,15 @@ test('[Integração] Pipeline de arquivos: impede concluir sem preservação no 
     }),
     readObjectRange: async () => new Uint8Array(0),
     storeAttachmentObject: async ({ objectKey }) => ({ stored: false, objectKey, sizeBytes: 0 }),
+    openAttachmentWriteStream: () => ({
+      write: async () => {
+        throw new Error('GCS_NOT_CONFIGURED');
+      },
+      abort: async () => undefined,
+      finalize: async () => {
+        throw new Error('GCS_NOT_CONFIGURED');
+      },
+    }),
     openObjectReadStream: async () => {
       throw new Error('GCS_NOT_CONFIGURED');
     },

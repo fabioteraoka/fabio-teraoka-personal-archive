@@ -924,6 +924,16 @@ class BatchOpFlusher {
     }
   }
 
+  async ensureCapacity(neededOps: number): Promise<boolean> {
+    if (this.count > 0 && this.count + neededOps > SAFE_FIRESTORE_BATCH_MAX_OPS) {
+      await this.batch.commit();
+      this.batch = writeBatch(this.db);
+      this.count = 0;
+      return true;
+    }
+    return false;
+  }
+
   async commitRemaining(): Promise<void> {
     if (this.count > 0) {
       await this.batch.commit();
@@ -2295,16 +2305,39 @@ export async function handleFirestoreApiRequest<T>(
       ? (bodyObj.attachments as NormalizedAttachmentRef[])
       : [];
 
-    const [existingConvs, existingNbs, existingDocs, existingAtts] = await Promise.all([
-      listOwnerCollection('conversations'),
-      listOwnerCollection('notebooks'),
-      listOwnerCollection('documents'),
-      listOwnerCollection('backup_attachments'),
+    // Checagem direcionada por ID determinístico (evita O(N^2) leituras de coleção por fatia)
+    const convTargetIds = conversations
+      .filter((c) => !completedSet.has(`conv:${c.sourcePlatform}:${c.externalConversationId}`))
+      .map((c) => makeDeterministicId('conv', uid!, c.sourcePlatform, c.externalConversationId));
+    const nbTargetIds = notebooks
+      .filter((n) => !completedSet.has(`nb:${n.externalNotebookId}`))
+      .map((n) => makeDeterministicId('nb', uid!, n.externalNotebookId));
+    const docTargetIds = documents
+      .filter((d) => !completedSet.has(`doc:${d.sourcePlatform}:${d.externalDocId}`))
+      .map((d) => makeDeterministicId('bdoc', uid!, d.sourcePlatform, d.externalDocId));
+    const attTargetIds = attachments
+      .filter((a) => Boolean(a.storageObjectKey) && !completedSet.has(`att:${a.sourcePlatform}:${a.externalId}`))
+      .map((a) => makeDeterministicId('batt', uid!, zipSha256.slice(0, 12), a.externalId));
+
+    const checkExistingIds = async (colName: string, ids: string[]): Promise<Set<string>> => {
+      const uniqueIds = Array.from(new Set(ids));
+      if (uniqueIds.length === 0) return new Set();
+      const snaps = await Promise.all(
+        uniqueIds.map((docId) => getDoc(doc(db, colName, docId)))
+      );
+      const found = new Set<string>();
+      for (const s of snaps) {
+        if (s.exists()) found.add(s.id);
+      }
+      return found;
+    };
+
+    const [existingConvIds, existingNbIds, existingDocIds, existingAttIds] = await Promise.all([
+      checkExistingIds('conversations', convTargetIds),
+      checkExistingIds('notebooks', nbTargetIds),
+      checkExistingIds('documents', docTargetIds),
+      checkExistingIds('backup_attachments', attTargetIds),
     ]);
-    const existingConvIds = new Set(existingConvs.map((r) => r.id));
-    const existingNbIds = new Set(existingNbs.map((r) => r.id));
-    const existingDocIds = new Set(existingDocs.map((r) => r.id));
-    const existingAttIds = new Set(existingAtts.map((r) => r.id));
 
     const flusher = new BatchOpFlusher(db);
     let conversationsAdded = 0;
@@ -2365,6 +2398,7 @@ export async function handleFirestoreApiRequest<T>(
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           };
+          await flusher.ensureCapacity(1);
           flusher.set(doc(db, 'conversations', convId), convPayload);
           existingConvIds.add(convId);
           await flusher.flushIfFull();
@@ -2375,6 +2409,10 @@ export async function handleFirestoreApiRequest<T>(
           if (existingMsgIds.has(msgId)) continue;
           const msgChunks = splitTextIntoChunks(msg.content);
           const isChunked = msgChunks.length > 1;
+          // Garante mensagem + todos os seus chunks no mesmo commit atômico (evita órfãos sem chunks na retomada)
+          if (1 + (isChunked ? msgChunks.length : 0) <= SAFE_FIRESTORE_BATCH_MAX_OPS) {
+            await flusher.ensureCapacity(1 + (isChunked ? msgChunks.length : 0));
+          }
           const msgPayload: Record<string, unknown> = {
             ownerUid: uid!,
             conversationId: convId,
@@ -2398,7 +2436,6 @@ export async function handleFirestoreApiRequest<T>(
             createdAt: serverTimestamp(),
           };
           flusher.set(doc(db, 'conversations', convId, 'messages', msgId), msgPayload);
-          await flusher.flushIfFull();
 
           if (isChunked) {
             for (let cIdx = 0; cIdx < msgChunks.length; cIdx++) {
@@ -2414,10 +2451,13 @@ export async function handleFirestoreApiRequest<T>(
               );
               await flusher.flushIfFull();
             }
+          } else {
+            await flusher.flushIfFull();
           }
           messagesAdded += 1;
         }
 
+        await flusher.commitRemaining();
         completedSet.add(extKey);
         if (!convAlreadyExists) {
           conversationsAdded += 1;
@@ -2454,6 +2494,7 @@ export async function handleFirestoreApiRequest<T>(
             continue;
           }
         } else {
+          await flusher.ensureCapacity(1);
           flusher.set(doc(db, 'notebooks', nbId), {
             ownerUid: uid!,
             batchId,
@@ -2484,6 +2525,9 @@ export async function handleFirestoreApiRequest<T>(
           if (existingSrcIds.has(srcId)) continue;
           const srcChunks = src.extractedText ? splitTextIntoChunks(src.extractedText) : [];
           const isChunked = srcChunks.length > 1;
+          if (1 + (isChunked ? srcChunks.length : 0) <= SAFE_FIRESTORE_BATCH_MAX_OPS) {
+            await flusher.ensureCapacity(1 + (isChunked ? srcChunks.length : 0));
+          }
           flusher.set(doc(db, 'notebooks', nbId, 'sources', srcId), {
             ownerUid: uid!,
             notebookId: nbId,
@@ -2501,7 +2545,6 @@ export async function handleFirestoreApiRequest<T>(
             limitationNote: src.limitationNote ? src.limitationNote.slice(0, 500) : null,
             createdAt: serverTimestamp(),
           });
-          await flusher.flushIfFull();
           if (isChunked) {
             for (let cIdx = 0; cIdx < srcChunks.length; cIdx++) {
               flusher.set(
@@ -2516,6 +2559,8 @@ export async function handleFirestoreApiRequest<T>(
               );
               await flusher.flushIfFull();
             }
+          } else {
+            await flusher.flushIfFull();
           }
           sourcesAdded += 1;
         }
@@ -2523,6 +2568,7 @@ export async function handleFirestoreApiRequest<T>(
         for (const art of nb.artifacts) {
           const artId = makeDeterministicId('nart', nbId, art.externalArtifactId);
           if (existingArtIds.has(artId)) continue;
+          await flusher.ensureCapacity(1);
           flusher.set(doc(db, 'notebooks', nbId, 'artifacts', artId), {
             ownerUid: uid!,
             notebookId: nbId,
@@ -2542,6 +2588,7 @@ export async function handleFirestoreApiRequest<T>(
           artifactsAdded += 1;
         }
 
+        await flusher.commitRemaining();
         completedSet.add(extKey);
         if (!nbAlreadyExists) {
           notebooksAdded += 1;
@@ -2569,6 +2616,9 @@ export async function handleFirestoreApiRequest<T>(
         }
         const docChunks = d.originalContent ? splitTextIntoChunks(d.originalContent) : [];
         const isChunked = docChunks.length > 1;
+        if (1 + (isChunked ? docChunks.length : 0) <= SAFE_FIRESTORE_BATCH_MAX_OPS) {
+          await flusher.ensureCapacity(1 + (isChunked ? docChunks.length : 0));
+        }
         flusher.set(doc(db, 'documents', docId), {
           ownerUid: uid!,
           sourceId: batchId,
@@ -2598,7 +2648,6 @@ export async function handleFirestoreApiRequest<T>(
           updatedAt: serverTimestamp(),
         });
         existingDocIds.add(docId);
-        await flusher.flushIfFull();
 
         if (isChunked) {
           for (let cIdx = 0; cIdx < docChunks.length; cIdx++) {
@@ -2612,6 +2661,7 @@ export async function handleFirestoreApiRequest<T>(
             await flusher.flushIfFull();
           }
         }
+        await flusher.commitRemaining();
         completedSet.add(extKey);
         documentsAdded += 1;
       } catch (docErr) {
@@ -2622,6 +2672,7 @@ export async function handleFirestoreApiRequest<T>(
       }
     }
 
+    const pendingAttKeys: string[] = [];
     for (const att of attachments) {
       if (!att.storageObjectKey) continue;
       const extKey = `att:${att.sourcePlatform}:${att.externalId}`;
@@ -2631,6 +2682,11 @@ export async function handleFirestoreApiRequest<T>(
         if (existingAttIds.has(attId)) {
           completedSet.add(extKey);
           continue;
+        }
+        const flushedBefore = await flusher.ensureCapacity(1);
+        if (flushedBefore) {
+          for (const k of pendingAttKeys) completedSet.add(k);
+          pendingAttKeys.length = 0;
         }
         flusher.set(doc(db, 'backup_attachments', attId), {
           ownerUid: uid!,
@@ -2647,8 +2703,7 @@ export async function handleFirestoreApiRequest<T>(
           createdAt: serverTimestamp(),
         });
         existingAttIds.add(attId);
-        await flusher.flushIfFull();
-        completedSet.add(extKey);
+        pendingAttKeys.push(extKey);
         attachmentsAdded += 1;
       } catch (attErr) {
         itemErrors.push({
@@ -2659,6 +2714,7 @@ export async function handleFirestoreApiRequest<T>(
     }
 
     await flusher.commitRemaining();
+    for (const k of pendingAttKeys) completedSet.add(k);
 
     const mergedKeys = Array.from(completedSet).slice(0, 8000);
     const nextCounts = {

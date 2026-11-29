@@ -1,4 +1,4 @@
-import { readZipCentralDirectory, readZipEntryText, type RandomAccessSource } from '../zipReader.ts';
+import { readZipCentralDirectory, readZipEntryPrefixText, readZipEntryText, type RandomAccessSource } from '../zipReader.ts';
 import {
   DEFAULT_BACKUP_ZIP_LIMITS,
   type BackupOriginSelection,
@@ -49,9 +49,11 @@ export async function detectBackupOriginFromZip(
   const hasTakeoutPaths = entries.some((e) => {
     const lower = e.path.toLowerCase();
     return (
-      /(^|\/)(notebooklm|gemini|gemini apps|bard)(\/|$)/i.test(lower) ||
+      /(^|\/)(notebooklm|gemini|gemini apps|apps do gemini|bard)(\/|$)/i.test(lower) ||
       lower.includes('minha atividade/gemini') ||
+      lower.includes('minha atividade/apps do gemini') ||
       lower.includes('my activity/gemini') ||
+      lower.includes('apps do gemini') ||
       lower.startsWith('takeout/')
     );
   });
@@ -68,31 +70,49 @@ export async function detectBackupOriginFromZip(
     bases.has('library_files.json') ||
     bases.has('shared_conversations.json') ||
     bases.has('export_manifest.json') ||
-    bases.has('message_feedback.json');
+    bases.has('message_feedback.json') ||
+    bases.has('chat.html') ||
+    bases.has('user.json') ||
+    bases.has('model_comparisons.json');
 
   if (hasChatGptShards || hasChatGptMarkers) {
-    reasons.push('Detectados manifestos característicos da exportação ChatGPT (conversations-*.json / mapping).');
+    reasons.push('Detectados manifestos característicos da exportação ChatGPT (conversations-*.json / mapping / chat.html).');
     return { origin: 'chatgpt', confidence: 'high', reasons };
   }
 
   const convEntry = entries.find((e) => baseNameLower(e.path) === 'conversations.json');
-  if (convEntry && convEntry.uncompressedSize <= 25 * 1024 * 1024) {
+  if (convEntry) {
+    if (convEntry.uncompressedSize <= 25 * 1024 * 1024) {
+      try {
+        const sampleText = await readZipEntryText(source, convEntry, limits);
+        const parsed = JSON.parse(sampleText) as unknown;
+        if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
+          const first = parsed[0] as Record<string, unknown>;
+          if ('mapping' in first || 'current_node' in first) {
+            reasons.push('Detectado "conversations.json" com árvore "mapping" / "current_node" do ChatGPT.');
+            return { origin: 'chatgpt', confidence: 'high', reasons };
+          }
+          if ('chat_messages' in first && 'uuid' in first) {
+            reasons.push('Detectado "conversations.json" com estrutura "uuid" + "chat_messages" compatível com Claude.');
+            return { origin: 'claude', confidence: 'high', reasons };
+          }
+        }
+      } catch {
+        // Fallback para inspeção por prefixo abaixo
+      }
+    }
     try {
-      const sampleText = await readZipEntryText(source, convEntry, limits);
-      const parsed = JSON.parse(sampleText) as unknown;
-      if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object' && parsed[0] !== null) {
-        const first = parsed[0] as Record<string, unknown>;
-        if ('mapping' in first || 'current_node' in first) {
-          reasons.push('Detectado "conversations.json" com árvore "mapping" / "current_node" do ChatGPT.');
-          return { origin: 'chatgpt', confidence: 'high', reasons };
-        }
-        if ('chat_messages' in first && 'uuid' in first) {
-          reasons.push('Detectado "conversations.json" com estrutura "uuid" + "chat_messages" compatível com Claude.');
-          return { origin: 'claude', confidence: 'high', reasons };
-        }
+      const prefix = await readZipEntryPrefixText(source, convEntry, 65536, limits);
+      if (/"mapping"\s*:/.test(prefix) && (/"current_node"\s*:/.test(prefix) || /"create_time"\s*:/.test(prefix))) {
+        reasons.push('Detectado prefixo de "conversations.json" (>25 MB) com árvore "mapping" do ChatGPT.');
+        return { origin: 'chatgpt', confidence: 'high', reasons };
+      }
+      if (/"chat_messages"\s*:/.test(prefix) && /"uuid"\s*:/.test(prefix)) {
+        reasons.push('Detectado prefixo de "conversations.json" com estrutura compatível com Claude.');
+        return { origin: 'claude', confidence: 'high', reasons };
       }
     } catch {
-      // Fallback abaixo se não der para inspecionar amostra
+      // Fallback para inconclusivo caso leitura por prefixo falhe
     }
   }
 

@@ -82,6 +82,16 @@ function isGrokBackendEntry(entryPath: string): boolean {
   return base === 'prod-grok-backend.json' || /^grok-backend.*\.json$/.test(base);
 }
 
+function unwrapGrokResponse(raw: unknown): GrokResponseRaw {
+  if (raw && typeof raw === 'object' && 'response' in raw) {
+    const inner = (raw as { response?: unknown }).response;
+    if (inner && typeof inner === 'object') {
+      return inner as GrokResponseRaw;
+    }
+  }
+  return (raw && typeof raw === 'object' ? raw : {}) as GrokResponseRaw;
+}
+
 function buildGrokAssetLookup(entries: ZipEntryMeta[]): Map<string, ZipEntryMeta> {
   const map = new Map<string, ZipEntryMeta>();
   for (const e of entries) {
@@ -192,11 +202,12 @@ export const grokAdapter: BackupPlatformAdapter = {
         if (Array.isArray(parsed.conversations)) {
           conversationsCount += parsed.conversations.length;
           for (const item of parsed.conversations) {
-            const responses = Array.isArray(item.responses)
+            const rawList = Array.isArray(item.responses)
               ? item.responses
               : Array.isArray(item.messages)
               ? item.messages
               : [];
+            const responses = rawList.map(unwrapGrokResponse);
             messagesCount += responses.length;
             for (const r of responses) {
               attachmentsCount +=
@@ -293,11 +304,12 @@ export const grokAdapter: BackupPlatformAdapter = {
         const title =
           String(convObj.title ?? '').trim() || `Conversa Grok (${externalConversationId.slice(0, 8)})`;
 
-        const rawResponses = Array.isArray(item.responses)
+        const rawResponsesList = Array.isArray(item.responses)
           ? item.responses
           : Array.isArray(item.messages)
           ? item.messages
           : [];
+        const rawResponses = rawResponsesList.map(unwrapGrokResponse);
 
         // Construir mapa pai -> filhos para preservar árvore/ramos do Grok
         const byRespId = new Map<string, GrokResponseRaw>();

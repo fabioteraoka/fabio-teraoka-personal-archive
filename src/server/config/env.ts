@@ -46,6 +46,7 @@ export interface AppServerConfig {
   backupMaxAgeHours: number;
   backupRunnerToken: string | null;
   backupRunnerTokenConfigured: boolean;
+  backupSessionSecret?: string | null;
 }
 
 function cleanEnv(value: string | undefined): string | null {
@@ -166,5 +167,6 @@ export function getServerConfig(): AppServerConfig {
       Number.isFinite(parsedMaxAgeHours) && parsedMaxAgeHours > 0 ? parsedMaxAgeHours : 24,
     backupRunnerToken,
     backupRunnerTokenConfigured: Boolean(backupRunnerToken),
+    backupSessionSecret: cleanEnv(process.env.BACKUP_SESSION_SECRET),
   };
 }

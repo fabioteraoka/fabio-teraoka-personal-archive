@@ -482,6 +482,18 @@ export const chatgptAdapter: BackupPlatformAdapter = {
           keptIds.add(nodeId);
           const { text, pointerIds } = extractMessageTextAndAssetPointers(msg.content);
           const msgAttachments: NormalizedAttachmentRef[] = [];
+          const msgAttachmentKeys = new Set<string>();
+          const pushMsgAttachment = (ref: NormalizedAttachmentRef) => {
+            const key = ref.zipEntryPath ? `zip:${ref.zipEntryPath}` : `ext:${ref.externalId}`;
+            if (msgAttachmentKeys.has(key)) return;
+            msgAttachmentKeys.add(key);
+            msgAttachments.push(ref);
+            convAttachments.push(ref);
+            if (!attachmentDedup.has(ref.externalId)) {
+              attachmentDedup.add(ref.externalId);
+              attachments.push(ref);
+            }
+          };
 
           const metaAtts = Array.isArray(msg.metadata?.attachments) ? msg.metadata!.attachments : [];
           for (const att of metaAtts) {
@@ -489,7 +501,7 @@ export const chatgptAdapter: BackupPlatformAdapter = {
             const mappedName = assetFileNames.get(attId) ?? att.name ?? attId;
             const zipMatch = findEntryForAsset(entryLookup, ctx.entries, [attId, mappedName, att.name]);
             if (zipMatch) matchedZipPaths.add(zipMatch.path);
-            const ref: NormalizedAttachmentRef = {
+            pushMsgAttachment({
               externalId: attId,
               zipEntryPath: zipMatch?.path ?? null,
               filename: mappedName,
@@ -498,13 +510,7 @@ export const chatgptAdapter: BackupPlatformAdapter = {
               sha256Hash: null,
               storageObjectKey: null,
               sourcePlatform: 'chatgpt',
-            };
-            msgAttachments.push(ref);
-            convAttachments.push(ref);
-            if (!attachmentDedup.has(ref.externalId)) {
-              attachmentDedup.add(ref.externalId);
-              attachments.push(ref);
-            }
+            });
           }
 
           for (const ptr of pointerIds) {
@@ -512,7 +518,7 @@ export const chatgptAdapter: BackupPlatformAdapter = {
             const mappedName = assetFileNames.get(ptr) ?? assetFileNames.get(cleanId) ?? cleanId;
             const zipMatch = findEntryForAsset(entryLookup, ctx.entries, [ptr, cleanId, mappedName]);
             if (zipMatch) matchedZipPaths.add(zipMatch.path);
-            const ref: NormalizedAttachmentRef = {
+            pushMsgAttachment({
               externalId: cleanId,
               zipEntryPath: zipMatch?.path ?? null,
               filename: mappedName,
@@ -521,13 +527,7 @@ export const chatgptAdapter: BackupPlatformAdapter = {
               sha256Hash: null,
               storageObjectKey: null,
               sourcePlatform: 'chatgpt',
-            };
-            msgAttachments.push(ref);
-            convAttachments.push(ref);
-            if (!attachmentDedup.has(ref.externalId)) {
-              attachmentDedup.add(ref.externalId);
-              attachments.push(ref);
-            }
+            });
           }
 
           const bInfo = branchDepthInfo.get(nodeId) ?? { branchId: 'root-0', siblingIndex: 0 };
@@ -646,7 +646,7 @@ export const chatgptAdapter: BackupPlatformAdapter = {
       }
 
       // Arquivos binários/anexos presentes no ZIP
-      const isBinaryAsset = /\.(png|jpg|jpeg|webp|gif|pdf|docx|pptx|mp3|wav|m4a|mp4|csv|txt|md)$/i.test(base);
+      const isBinaryAsset = /\.(png|jpg|jpeg|webp|gif|svg|bmp|heic|pdf|docx|pptx|xlsx|xls|rtf|mp3|wav|m4a|ogg|mp4|csv|tsv|txt|md)$/i.test(base);
       if (isBinaryAsset && !matchedZipPaths.has(entry.path)) {
         const refId = base.match(/^(file[-_][a-zA-Z0-9]+)/)?.[1] ?? entry.path;
         if (!attachmentDedup.has(refId)) {

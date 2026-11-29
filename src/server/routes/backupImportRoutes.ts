@@ -55,6 +55,14 @@ function parseContentRangeHeader(
   return null;
 }
 
+function extractBearerToken(req: AuthenticatedRequest): string {
+  const raw = req.headers.authorization;
+  if (typeof raw === 'string' && /^Bearer\s+/i.test(raw)) {
+    return raw.replace(/^Bearer\s+/i, '').trim();
+  }
+  return '';
+}
+
 function enforceStrictVerifiedOwner(
   req: AuthenticatedRequest,
   res: Response,
@@ -133,6 +141,7 @@ export function createBackupImportRoutes(deps: BackupImportRouterDeps = {}): Rou
         expectedSizeBytes: parsed.expectedSizeBytes,
         zipSha256: parsed.zipSha256,
         originSelection: parsed.originSelection,
+        callerIdToken: extractBearerToken(req),
       });
 
       res.status(201).json({
@@ -143,6 +152,7 @@ export function createBackupImportRoutes(deps: BackupImportRouterDeps = {}): Rou
         committedBytes: session.committedBytes,
         completed: session.completed,
         verified: session.verified,
+        uploadSessionExpired: session.uploadSessionExpired,
         chunkSizeRecommendedBytes: 4 * 1024 * 1024, // 4 MiB (múltiplo de 256 KiB exigido pelo GCS)
       });
     } catch (err) {
@@ -154,7 +164,8 @@ export function createBackupImportRoutes(deps: BackupImportRouterDeps = {}): Rou
     try {
       const session = await getService().refreshSessionProgress(
         req.params.sessionId,
-        req.authUser!.firebaseUid
+        req.authUser!.firebaseUid,
+        extractBearerToken(req)
       );
       res.json({
         sessionId: session.id,
@@ -165,8 +176,33 @@ export function createBackupImportRoutes(deps: BackupImportRouterDeps = {}): Rou
         committedBytes: session.committedBytes,
         completed: session.completed,
         verified: session.verified,
+        uploadSessionExpired: session.uploadSessionExpired,
         verifiedObject: session.verifiedObject,
-        hasExtractedCache: Boolean(session.extracted),
+        hasExtractedCache: Boolean(session.extractedSummary),
+        chunkSizeRecommendedBytes: 4 * 1024 * 1024,
+      });
+    } catch (err) {
+      handleRouteError(err, res);
+    }
+  });
+
+  router.post('/sessions/:sessionId/recover-upload', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const session = await getService().rotateUploadSession(
+        req.params.sessionId,
+        req.authUser!.firebaseUid,
+        extractBearerToken(req)
+      );
+      res.json({
+        sessionId: session.id,
+        objectKey: session.objectKey,
+        expectedSizeBytes: session.expectedSizeBytes,
+        zipSha256: session.zipSha256,
+        committedBytes: session.committedBytes,
+        completed: session.completed,
+        verified: session.verified,
+        uploadSessionExpired: session.uploadSessionExpired,
+        chunkSizeRecommendedBytes: 4 * 1024 * 1024,
       });
     } catch (err) {
       handleRouteError(err, res);
@@ -215,6 +251,7 @@ export function createBackupImportRoutes(deps: BackupImportRouterDeps = {}): Rou
           endByteInclusive: range.endByteInclusive,
           totalBytes: range.totalBytes,
           chunk: new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
+          callerIdToken: extractBearerToken(req),
         });
 
         res.json(result);
@@ -228,7 +265,8 @@ export function createBackupImportRoutes(deps: BackupImportRouterDeps = {}): Rou
     try {
       const session = await getService().completeAndVerifyUpload(
         req.params.sessionId,
-        req.authUser!.firebaseUid
+        req.authUser!.firebaseUid,
+        extractBearerToken(req)
       );
       res.json({
         sessionId: session.id,
@@ -249,6 +287,7 @@ export function createBackupImportRoutes(deps: BackupImportRouterDeps = {}): Rou
         ownerUid: req.authUser!.firebaseUid,
         overrideOrigin: parsed?.overrideOrigin,
         preserveAttachmentsInGcs: parsed?.preserveAttachmentsInGcs ?? true,
+        callerIdToken: extractBearerToken(req),
       });
 
       const r = extracted.result;
@@ -325,12 +364,13 @@ export function createBackupImportRoutes(deps: BackupImportRouterDeps = {}): Rou
       const offset = Number.parseInt(String(req.query.offset ?? '0'), 10) || 0;
       const limit = Number.parseInt(String(req.query.limit ?? '25'), 10) || 25;
 
-      const slice = getService().getExtractedItemsSlice({
+      const slice = await getService().getExtractedItemsSlice({
         sessionId: req.params.sessionId,
         ownerUid: req.authUser!.firebaseUid,
         kind: kindRaw,
         offset,
         limit,
+        callerIdToken: extractBearerToken(req),
       });
       res.json(slice);
     } catch (err) {

@@ -465,3 +465,97 @@ export async function readZipEntryText(
   const bytes = await readZipEntryBytes(source, entry, limits);
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
+
+export async function readZipEntryPrefixText(
+  source: RandomAccessSource,
+  entry: ZipEntryMeta,
+  maxBytes = 65536,
+  limits: BackupZipLimits = DEFAULT_BACKUP_ZIP_LIMITS
+): Promise<string> {
+  if (entry.isEncrypted) {
+    throw new ZipSecurityError(
+      'ZIP_ENCRYPTED_NOT_SUPPORTED',
+      `Entrada criptografada "${entry.path}" não é suportada.`
+    );
+  }
+  if (entry.compressionMethod !== 0 && entry.compressionMethod !== 8) {
+    throw new ZipSecurityError(
+      'ZIP_UNSUPPORTED_COMPRESSION',
+      `Método de compressão (${entry.compressionMethod}) não suportado em "${entry.path}".`
+    );
+  }
+
+  const { dataStart, dataEnd } = await getCompressedDataSpan(source, entry);
+  if (entry.compressionMethod === 0) {
+    const end = Math.min(dataEnd, dataStart + maxBytes);
+    const slice = await source.readRange(dataStart, end);
+    return new TextDecoder('utf-8', { fatal: false }).decode(slice);
+  }
+
+  if (typeof DecompressionStream === 'undefined') {
+    const bytes = await readZipEntryBytes(source, entry, limits);
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, maxBytes));
+  }
+
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+
+  const chunks: Uint8Array[] = [];
+  let totalRead = 0;
+  let stopEarly = false;
+
+  const consume = (async () => {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const remaining = maxBytes - totalRead;
+        if (remaining <= 0) {
+          stopEarly = true;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        const piece = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        chunks.push(piece);
+        totalRead += piece.byteLength;
+        if (totalRead >= maxBytes) {
+          stopEarly = true;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+      }
+    }
+  })();
+
+  const feed = (async () => {
+    try {
+      const sliceStep = 64 * 1024;
+      let offset = dataStart;
+      while (offset < dataEnd && !stopEarly) {
+        const end = Math.min(dataEnd, offset + sliceStep);
+        const slice = await source.readRange(offset, end);
+        const copy = new Uint8Array(slice.byteLength);
+        copy.set(slice);
+        await writer.write(copy);
+        offset = end;
+      }
+      if (!stopEarly) {
+        await writer.close().catch(() => undefined);
+      } else {
+        await writer.abort().catch(() => undefined);
+      }
+    } catch {
+      await writer.abort().catch(() => undefined);
+    }
+  })();
+
+  await Promise.allSettled([feed, consume]);
+  const out = new Uint8Array(totalRead);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.byteLength;
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(out);
+}

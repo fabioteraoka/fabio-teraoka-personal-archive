@@ -51,6 +51,10 @@ service cloud.firestore {
       return !(key in data) || data[key] == null || (data[key] is list && data[key].size() <= maxLen);
     }
 
+    function isOptionalMap(data, key) {
+      return !(key in data) || data[key] == null || data[key] is map;
+    }
+
     function isValidPrivacy(val) {
       return val in ['private', 'restricted', 'public_approved'];
     }
@@ -514,6 +518,29 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidBackupImportSession(data, sessionId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'originalFilename', 'mimeType', 'expectedSizeBytes', 'zipSha256', 'originSelection', 'objectKey', 'uploadUriEncrypted', 'uploadUriSha256', 'committedBytes', 'completed', 'verified', 'uploadSessionExpired', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'originalFilename', 'mimeType', 'expectedSizeBytes', 'zipSha256', 'originSelection', 'objectKey', 'uploadUriEncrypted', 'uploadUriSha256', 'committedBytes', 'completed', 'verified', 'uploadSessionExpired', 'verifiedObject', 'extractedSummary', 'createdAt', 'updatedAt'])
+        && data.id == sessionId
+        && data.ownerUid == request.auth.uid
+        && data.originalFilename is string && data.originalFilename.size() >= 1 && data.originalFilename.size() <= 240
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 160
+        && data.expectedSizeBytes is int && data.expectedSizeBytes > 22
+        && data.zipSha256 is string && data.zipSha256.size() == 64 && data.zipSha256.matches('^[a-f0-9]{64}$')
+        && data.originSelection in ['auto', 'chatgpt', 'grok', 'google_takeout', 'claude']
+        && data.objectKey is string && data.objectKey.size() >= 1 && data.objectKey.size() <= 500 && data.objectKey.matches('^originals/backups/.*')
+        && data.uploadUriEncrypted is string && data.uploadUriEncrypted.size() >= 10 && data.uploadUriEncrypted.size() <= 4000 && data.uploadUriEncrypted.matches('^enc:v1:.*')
+        && data.uploadUriSha256 is string && data.uploadUriSha256.size() == 64 && data.uploadUriSha256.matches('^[a-f0-9]{64}$')
+        && data.committedBytes is int && data.committedBytes >= 0
+        && data.completed is bool
+        && data.verified is bool
+        && data.uploadSessionExpired is bool
+        && isOptionalMap(data, 'verifiedObject')
+        && isOptionalMap(data, 'extractedSummary')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Sonda de conectividade (sem dados sensíveis)
     match /test/connection {
       allow get: if true;
@@ -917,6 +944,26 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isValidId(attachmentId) && isAdmin() && existing().ownerUid == request.auth.uid;
+    }
+
+    match /backup_import_sessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(sessionId) && isAdmin()
+        && isValidBackupImportSession(incoming(), sessionId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sessionId) && isAdmin()
+        && isValidBackupImportSession(incoming(), sessionId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().id == existing().id
+        && incoming().zipSha256 == existing().zipSha256
+        && incoming().expectedSizeBytes == existing().expectedSizeBytes
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['objectKey', 'uploadUriEncrypted', 'uploadUriSha256', 'committedBytes', 'completed', 'verified', 'uploadSessionExpired', 'verifiedObject', 'extractedSummary', 'updatedAt']);
+      allow delete: if false;
     }
   }
 }

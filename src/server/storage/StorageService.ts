@@ -1,5 +1,9 @@
 import crypto from 'crypto';
+import { once } from 'events';
 import path from 'path';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
+import zlib from 'zlib';
 import { Storage } from '@google-cloud/storage';
 import { getServerConfig } from '../config/env.ts';
 
@@ -52,6 +56,16 @@ export interface ResumableChunkResult {
   statusCode: number;
 }
 
+export class ResumableUploadExpiredError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 410) {
+    super(message);
+    this.name = 'ResumableUploadExpiredError';
+    this.statusCode = statusCode;
+  }
+}
+
 export interface VerifiedGcsObjectResult {
   persisted: boolean;
   objectKey: string;
@@ -61,7 +75,18 @@ export interface VerifiedGcsObjectResult {
   crc32c: string | null;
   md5Hash: string | null;
   verifiedAt: string;
+  customMetadata?: Record<string, string>;
   error?: string;
+}
+
+export interface IAttachmentWriteStream {
+  write(chunk: Uint8Array): Promise<void>;
+  abort(reason?: unknown): Promise<void>;
+  finalize(finalMetadata?: Record<string, string>): Promise<{
+    stored: boolean;
+    objectKey: string;
+    sizeBytes: number;
+  }>;
 }
 
 export interface IBackupStorageService {
@@ -99,6 +124,21 @@ export interface IBackupStorageService {
     mimeType: string;
     metadata?: Record<string, string>;
   }): Promise<{ stored: boolean; objectKey: string; sizeBytes: number }>;
+  openAttachmentWriteStream(params: {
+    objectKey: string;
+    mimeType: string;
+    metadata?: Record<string, string>;
+  }): IAttachmentWriteStream;
+  storeCompressedJsonObject?(params: {
+    objectKey: string;
+    data: unknown;
+    metadata?: Record<string, string>;
+  }): Promise<{ objectKey: string; sha256: string; compressedBytes: number }>;
+  readCompressedJsonObject?<T = unknown>(params: {
+    objectKey: string;
+    expectedSha256?: string;
+  }): Promise<T>;
+  getOrCreateSessionWrappingKey?(): Promise<Buffer>;
   openObjectReadStream(params: {
     objectKey: string;
   }): Promise<{
@@ -380,6 +420,13 @@ class GoogleCloudStorageService implements IStorageService {
       };
     }
 
+    if (response.status === 404 || response.status === 410) {
+      throw new ResumableUploadExpiredError(
+        `Sessão de upload retomável expirada no GCS (HTTP ${response.status}).`,
+        response.status
+      );
+    }
+
     const detail = await response.text().catch(() => '');
     throw new Error(
       `Falha ao enviar chunk ao GCS (HTTP ${response.status}): ${detail.slice(0, 200)}`
@@ -406,6 +453,12 @@ class GoogleCloudStorageService implements IStorageService {
         completed: false,
         committedBytes: parseRangeHeaderCommittedBytes(response.headers.get('range')),
       };
+    }
+    if (response.status === 404 || response.status === 410) {
+      throw new ResumableUploadExpiredError(
+        `Sessão de upload retomável expirada no GCS (HTTP ${response.status}).`,
+        response.status
+      );
     }
     throw new Error(`Não foi possível consultar o progresso do upload retomável (HTTP ${response.status}).`);
   }
@@ -446,6 +499,15 @@ class GoogleCloudStorageService implements IStorageService {
 
     const [meta] = await file.getMetadata();
     const actualSize = Number(meta.size ?? 0);
+    const customMetadata: Record<string, string> = {};
+    if (meta.metadata && typeof meta.metadata === 'object') {
+      for (const [k, v] of Object.entries(meta.metadata)) {
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          customMetadata[k] = String(v);
+        }
+      }
+    }
+
     if (
       typeof params.expectedSizeBytes === 'number' &&
       actualSize !== params.expectedSizeBytes
@@ -459,6 +521,7 @@ class GoogleCloudStorageService implements IStorageService {
         crc32c: meta.crc32c ?? null,
         md5Hash: meta.md5Hash ?? null,
         verifiedAt: new Date().toISOString(),
+        customMetadata,
         error: `Tamanho divergente no GCS (esperado ${params.expectedSizeBytes} bytes, encontrado ${actualSize} bytes).`,
       };
     }
@@ -472,6 +535,7 @@ class GoogleCloudStorageService implements IStorageService {
       crc32c: meta.crc32c ?? null,
       md5Hash: meta.md5Hash ?? null,
       verifiedAt: new Date().toISOString(),
+      customMetadata,
     };
   }
 
@@ -502,33 +566,237 @@ class GoogleCloudStorageService implements IStorageService {
     return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength);
   }
 
+  openAttachmentWriteStream(params: {
+    objectKey: string;
+    mimeType: string;
+    metadata?: Record<string, string>;
+  }): IAttachmentWriteStream {
+    if (!this.storage || !this.bucketName) {
+      throw new Error('GCS_NOT_CONFIGURED: Bucket GCS não configurado para streaming de anexos.');
+    }
+    const file = this.storage.bucket(this.bucketName).file(params.objectKey);
+    const writeStream = file.createWriteStream({
+      resumable: true,
+      validation: 'crc32c',
+      contentType: params.mimeType,
+      metadata: params.metadata ? { metadata: params.metadata } : undefined,
+    });
+
+    let streamError: Error | null = null;
+    let totalBytes = 0;
+    let closed = false;
+
+    const completionPromise = new Promise<void>((resolve, reject) => {
+      writeStream.once('error', (err) => {
+        streamError = err instanceof Error ? err : new Error(String(err));
+        closed = true;
+        reject(streamError);
+      });
+      writeStream.once('finish', () => {
+        closed = true;
+        resolve();
+      });
+    });
+    // Evitar unhandledRejection se caller abortar antes de finalizar
+    completionPromise.catch(() => undefined);
+
+    return {
+      async write(chunk: Uint8Array): Promise<void> {
+        if (streamError) throw streamError;
+        if (closed) throw new Error('Stream de escrita no GCS já foi encerrado.');
+        totalBytes += chunk.byteLength;
+        const buf = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        if (!writeStream.write(buf)) {
+          await Promise.race([
+            once(writeStream, 'drain'),
+            completionPromise,
+          ]);
+        }
+        if (streamError) throw streamError;
+      },
+      async abort(reason?: unknown): Promise<void> {
+        if (closed) return;
+        closed = true;
+        const err = reason instanceof Error ? reason : new Error(String(reason ?? 'Abortado'));
+        writeStream.destroy(err);
+      },
+      async finalize(finalMetadata?: Record<string, string>) {
+        if (streamError) throw streamError;
+        writeStream.end();
+        await completionPromise;
+
+        if (finalMetadata && Object.keys(finalMetadata).length > 0) {
+          await file.setMetadata({
+            metadata: {
+              ...(params.metadata ?? {}),
+              ...finalMetadata,
+            },
+          });
+        }
+
+        const [exists] = await file.exists();
+        if (!exists) {
+          throw new Error(`Falha ao confirmar gravação em streaming do anexo "${params.objectKey}" no GCS.`);
+        }
+        const [meta] = await file.getMetadata();
+        const persistedSize = Number(meta.size ?? totalBytes);
+        if (persistedSize !== totalBytes) {
+          throw new Error(
+            `Tamanho persistido divergente para "${params.objectKey}": esperado ${totalBytes}, gravado ${persistedSize}.`
+          );
+        }
+
+        return {
+          stored: true,
+          objectKey: params.objectKey,
+          sizeBytes: persistedSize,
+        };
+      },
+    };
+  }
+
   async storeAttachmentObject(params: {
     objectKey: string;
     data: Uint8Array;
     mimeType: string;
     metadata?: Record<string, string>;
   }): Promise<{ stored: boolean; objectKey: string; sizeBytes: number }> {
-    if (!this.storage || !this.bucketName) {
-      throw new Error('GCS_NOT_CONFIGURED: Bucket GCS não configurado para armazenar anexos.');
+    const writer = this.openAttachmentWriteStream({
+      objectKey: params.objectKey,
+      mimeType: params.mimeType,
+      metadata: params.metadata,
+    });
+    try {
+      await writer.write(params.data);
+      return await writer.finalize();
+    } catch (err) {
+      await writer.abort(err).catch(() => undefined);
+      throw err;
     }
+  }
+
+  async storeCompressedJsonObject(params: {
+    objectKey: string;
+    data: unknown;
+    metadata?: Record<string, string>;
+  }): Promise<{ objectKey: string; sha256: string; compressedBytes: number }> {
+    if (!this.storage || !this.bucketName) {
+      throw new Error('GCS_NOT_CONFIGURED: Bucket GCS não configurado para persistir extração.');
+    }
+    const jsonString = JSON.stringify(params.data);
+    const compressed = await new Promise<Buffer>((resolve, reject) => {
+      zlib.gzip(Buffer.from(jsonString, 'utf8'), { level: 6 }, (err, out) => {
+        if (err) reject(err);
+        else resolve(out);
+      });
+    });
+    const sha256 = crypto.createHash('sha256').update(compressed).digest('hex');
+
     const file = this.storage.bucket(this.bucketName).file(params.objectKey);
-    const buf = Buffer.from(params.data.buffer, params.data.byteOffset, params.data.byteLength);
-    await file.save(buf, {
-      resumable: buf.byteLength > 8 * 1024 * 1024,
-      contentType: params.mimeType,
+    const writeStream = file.createWriteStream({
+      resumable: compressed.byteLength > 4 * 1024 * 1024,
+      validation: 'crc32c',
+      contentType: 'application/gzip',
       metadata: {
-        metadata: params.metadata,
+        metadata: {
+          ...(params.metadata ?? {}),
+          sha256,
+          encoding: 'gzip+json',
+        },
       },
     });
+    await pipeline(Readable.from([compressed]), writeStream);
+
+    return {
+      objectKey: params.objectKey,
+      sha256,
+      compressedBytes: compressed.byteLength,
+    };
+  }
+
+  async readCompressedJsonObject<T = unknown>(params: {
+    objectKey: string;
+    expectedSha256?: string;
+  }): Promise<T> {
+    if (!this.storage || !this.bucketName) {
+      throw new Error('GCS_NOT_CONFIGURED: Bucket GCS não configurado para ler extração.');
+    }
+    const file = this.storage.bucket(this.bucketName).file(params.objectKey);
     const [exists] = await file.exists();
     if (!exists) {
-      throw new Error(`Falha ao confirmar gravação do anexo "${params.objectKey}" no GCS.`);
+      throw new Error('OBJECT_NOT_FOUND');
     }
-    return {
-      stored: true,
-      objectKey: params.objectKey,
-      sizeBytes: buf.byteLength,
-    };
+
+    const compressedChunks: Buffer[] = [];
+    const hasher = crypto.createHash('sha256');
+    await new Promise<void>((resolve, reject) => {
+      const rs = file.createReadStream();
+      rs.on('data', (chunk: Buffer) => {
+        hasher.update(chunk);
+        compressedChunks.push(chunk);
+      });
+      rs.on('error', reject);
+      rs.on('end', () => resolve());
+    });
+
+    const compressed = Buffer.concat(compressedChunks);
+    const actualSha = hasher.digest('hex');
+    if (params.expectedSha256 && actualSha !== params.expectedSha256) {
+      throw new Error(`EXTRACTED_CHECKSUM_MISMATCH: Esperado ${params.expectedSha256}, obtido ${actualSha}.`);
+    }
+
+    const plainBuf = await new Promise<Buffer>((resolve, reject) => {
+      zlib.gunzip(compressed, (err, out) => {
+        if (err) reject(err);
+        else resolve(out);
+      });
+    });
+    return JSON.parse(plainBuf.toString('utf8')) as T;
+  }
+
+  private cachedWrappingKey: Buffer | null = null;
+
+  async getOrCreateSessionWrappingKey(): Promise<Buffer> {
+    if (this.cachedWrappingKey) {
+      return this.cachedWrappingKey;
+    }
+    if (!this.storage || !this.bucketName) {
+      throw new Error('GCS_NOT_CONFIGURED: Bucket GCS não configurado para chave de sessão.');
+    }
+    const keyObjectPath = '_internal/backup-session-wrapping-key.bin';
+    const file = this.storage.bucket(this.bucketName).file(keyObjectPath);
+
+    try {
+      const [exists] = await file.exists();
+      if (exists) {
+        const [raw] = await file.download();
+        if (raw.byteLength === 32) {
+          this.cachedWrappingKey = raw;
+          return raw;
+        }
+      }
+    } catch {
+      // Tenta criação atômica abaixo
+    }
+
+    const freshKey = crypto.randomBytes(32);
+    try {
+      await file.save(freshKey, {
+        resumable: false,
+        contentType: 'application/octet-stream',
+        preconditionOpts: { ifGenerationMatch: 0 },
+      });
+      this.cachedWrappingKey = freshKey;
+      return freshKey;
+    } catch {
+      // Outra instância do Cloud Run criou simultaneamente; baixar a chave vencedora
+      const [winner] = await file.download();
+      if (winner.byteLength !== 32) {
+        throw new Error('Chave de sessão privada no GCS inválida.');
+      }
+      this.cachedWrappingKey = winner;
+      return winner;
+    }
   }
 
   async openObjectReadStream(params: {

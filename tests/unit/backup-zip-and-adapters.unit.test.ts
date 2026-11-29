@@ -607,3 +607,130 @@ test('[Backup Unit] Google Takeout separa Gemini e NotebookLM e documenta limita
   // Arquivo não reconhecido não vira conversa falsa
   assert.ok(extracted.result.unrecognizedFiles.includes('Takeout/OutroServico/desconhecido.bin'));
 });
+
+// 15. Cifra AES-256-GCM de uploadUri + codificação Firestore REST v1
+import {
+  buildUploadUriAad,
+  decodeFirestoreFields,
+  decryptUploadUri,
+  encodeFirestoreFields,
+  encryptUploadUri,
+} from '../../src/server/services/backupSessionStore.ts';
+import { readZipEntryPrefixText } from '../../src/shared/backup/zipReader.ts';
+
+test('[Backup Unit] Criptografa uploadUri com AES-256-GCM e valida AAD, adulteração e Firestore REST fields', () => {
+  const key = crypto.randomBytes(32);
+  const aad = buildUploadUriAad('sess-1', 'owner-1', 'originals/backups/2026/11/abc_test.zip');
+  const plainUri = 'https://storage.googleapis.com/upload/storage/v1/b/bucket/o?upload_id=xyz123';
+
+  const { encrypted, sha256 } = encryptUploadUri(plainUri, key, aad);
+  assert.ok(encrypted.startsWith('enc:v1:'));
+  assert.ok(!encrypted.includes(plainUri));
+
+  const decrypted = decryptUploadUri(encrypted, key, aad, sha256);
+  assert.equal(decrypted, plainUri);
+
+  // Rejeita AAD de outra sessão/usuário
+  const wrongAad = buildUploadUriAad('sess-2', 'owner-1', 'originals/backups/2026/11/abc_test.zip');
+  assert.throws(() => decryptUploadUri(encrypted, key, wrongAad, sha256));
+
+  // Round-trip Firestore REST v1 Value encoding/decoding
+  const sample = {
+    id: 'sess-1',
+    expectedSizeBytes: 123456,
+    ratio: 1.5,
+    verified: true,
+    verifiedObject: null,
+    counts: { conversations: 12, attachments: 3 },
+    tags: ['a', 'b'],
+    createdAt: new Date('2026-11-29T08:00:00.000Z'),
+  };
+  const encoded = encodeFirestoreFields(sample);
+  assert.deepEqual(encoded.expectedSizeBytes, { integerValue: '123456' });
+  assert.deepEqual(encoded.ratio, { doubleValue: 1.5 });
+  assert.deepEqual(encoded.createdAt, { timestampValue: '2026-11-29T08:00:00.000Z' });
+
+  const decoded = decodeFirestoreFields(encoded);
+  assert.deepEqual(decoded, {
+    ...sample,
+    createdAt: '2026-11-29T08:00:00.000Z',
+  });
+});
+
+// 16. Edge cases dos adaptadores: Takeout PT-BR, NotebookLM/Notebooks/<Nome>, Grok envelope { response } e leitura de prefixo
+test('[Backup Unit] Suporta NotebookLM Notebooks/<Nome>, Apps do Gemini PT-BR, envelope Grok e prefixo em streaming', async () => {
+  const takeoutRealShape = buildSyntheticZip([
+    {
+      path: 'Takeout/Minha atividade/Apps do Gemini/MinhaAtividade.json',
+      data: JSON.stringify([
+        { title: 'Solicitou Analise este contrato', time: '2025-05-10T14:00:00Z', safeHtmlItem: [{ html: '<p>Análise concluída.</p>' }] },
+      ]),
+    },
+    {
+      path: 'Takeout/NotebookLM/Notebooks/Pesquisa 1/fontes/nota.txt',
+      data: 'Fonte dentro de Notebooks/<Nome>.',
+    },
+    {
+      path: 'Takeout/NotebookLM/Notebooks/Pesquisa 1/Notes/sintese.md',
+      data: '# Síntese',
+    },
+  ]);
+
+  const tAnalyzed = await analyzeBackupPackage({
+    source: createBufferRandomAccessSource(takeoutRealShape),
+    zipFilename: 'takeout-ptbr.zip',
+    zipSha256: sha256BytesSync(takeoutRealShape),
+  });
+  assert.equal(tAnalyzed.preAnalysis.detectedOrigin, 'google_takeout');
+  assert.ok(tAnalyzed.preAnalysis.detectedPlatforms.includes('gemini'));
+  assert.ok(tAnalyzed.preAnalysis.detectedPlatforms.includes('notebooklm'));
+
+  const tExtracted = await extractBackupWithAdapter({
+    context: tAnalyzed.context,
+    origin: 'google_takeout',
+  });
+  assert.equal(tExtracted.result.conversations.length, 1);
+  assert.equal(tExtracted.result.notebooks.length, 1);
+  assert.equal(tExtracted.result.notebooks[0].title, 'Pesquisa 1');
+  assert.equal(tExtracted.result.notebooks[0].sources.length, 1);
+  assert.equal(tExtracted.result.notebooks[0].artifacts.length, 1);
+
+  // Grok envelope { response: { ... } }
+  const grokEnvelopeZip = buildSyntheticZip([
+    {
+      path: 'prod-grok-backend.json',
+      data: JSON.stringify({
+        conversations: [
+          {
+            conversation: { id: 'g-env-1', title: 'Envelope Grok' },
+            responses: [
+              { response: { _id: 'e1', sender: 'human', message: 'Olá envelope', create_time: 1739190600 } },
+              { response: { _id: 'e2', sender: 'assistant', parent_response_id: 'e1', message: 'Resposta envelope', create_time: 1739190605 } },
+            ],
+          },
+        ],
+      }),
+    },
+  ]);
+  const gAnalyzed = await analyzeBackupPackage({
+    source: createBufferRandomAccessSource(grokEnvelopeZip),
+    zipFilename: 'grok-envelope.zip',
+    zipSha256: sha256BytesSync(grokEnvelopeZip),
+  });
+  const gExtracted = await extractBackupWithAdapter({
+    context: gAnalyzed.context,
+    origin: 'grok',
+  });
+  assert.equal(gExtracted.result.conversations.length, 1);
+  assert.equal(gExtracted.result.conversations[0].messages.length, 2);
+
+  // Prefix reader limitado a N bytes
+  const bigPrefixText = JSON.stringify([{ id: 'c1', mapping: { r1: { id: 'r1' } }, current_node: 'r1' }]);
+  const prefZip = buildSyntheticZip([{ path: 'conversations.json', data: bigPrefixText, compress: true }]);
+  const prefSrc = createBufferRandomAccessSource(prefZip);
+  const prefDir = await readZipCentralDirectory(prefSrc);
+  const prefix = await readZipEntryPrefixText(prefSrc, prefDir.entries[0], 32);
+  assert.equal(prefix.length, 32);
+  assert.ok(prefix.startsWith('[{"id":"c1","mapping":'));
+});
+
