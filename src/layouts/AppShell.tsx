@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   Sun,
   Tags,
+  Upload,
   X,
 } from 'lucide-react';
 import { useAuth } from '../components/AuthContext';
@@ -36,6 +37,7 @@ export type NavSectionId =
   | 'categories'
   | 'search'
   | 'shares'
+  | 'backup_imports'
   | 'ai_integrations'
   | 'admin';
 
@@ -57,6 +59,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'categories', label: 'Categorias', icon: Tags },
   { id: 'search', label: 'Pesquisa', icon: Search },
   { id: 'shares', label: 'Compartilhamentos', icon: Share2 },
+  { id: 'backup_imports', label: 'Importar backups de IAs', icon: Upload },
   { id: 'ai_integrations', label: 'Integrações com IAs', icon: KeyRound },
   { id: 'admin', label: 'Administração', icon: ShieldCheck },
 ];

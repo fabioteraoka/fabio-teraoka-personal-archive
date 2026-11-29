@@ -24,7 +24,8 @@ function shouldUseFirestoreStore(path: string): boolean {
     path.startsWith('/api/health') ||
     path === '/api/me' ||
     path.startsWith('/api/integrations/') ||
-    path.startsWith('/api/admin/ai-bridge/')
+    path.startsWith('/api/admin/ai-bridge/') ||
+    path.startsWith('/api/backup-imports/')
   ) {
     return false;
   }
@@ -99,3 +100,42 @@ export async function apiRequest<T>(
 
   return (await res.json()) as T;
 }
+
+export async function downloadPrivateBackupObject(
+  objectKey: string,
+  suggestedFilename?: string
+): Promise<void> {
+  const token = await getCurrentIdToken();
+  if (!token) {
+    throw new ApiError(
+      'Sessão Google não autenticada para download de arquivo privado.',
+      401,
+      'AUTH_TOKEN_REQUIRED'
+    );
+  }
+
+  const res = await fetch(
+    `/api/backup-imports/objects/download?key=${encodeURIComponent(objectKey)}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    }
+  );
+
+  if (!res.ok) {
+    return parseErrorResponse(res);
+  }
+
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = suggestedFilename || objectKey.split('/').pop() || 'arquivo-backup';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+

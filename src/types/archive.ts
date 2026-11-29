@@ -277,6 +277,17 @@ export interface SourceRecord {
   updated_at: string;
 }
 
+export interface BackupAttachmentRef {
+  external_id: string;
+  zip_entry_path: string | null;
+  filename: string;
+  mime_type: string;
+  size_bytes: number | null;
+  sha256_hash: string | null;
+  storage_object_key: string | null;
+  source_platform?: string;
+}
+
 export interface DocumentRecord {
   id: string;
   source_id: string | null;
@@ -284,6 +295,7 @@ export interface DocumentRecord {
   category_name?: string | null;
   project_id: string | null;
   project_title?: string | null;
+  source_platform?: string | null;
   title: string;
   description: string | null;
   document_type: string;
@@ -294,6 +306,9 @@ export interface DocumentRecord {
   storage_object_key: string | null;
   processed_object_key: string | null;
   original_content: string | null;
+  is_chunked?: boolean;
+  chunk_count?: number;
+  limitation_note?: string | null;
   summary: string | null;
   origin_type: OriginType;
   validation_status: ValidationStatus;
@@ -306,12 +321,23 @@ export interface DocumentRecord {
 export interface ConversationMessage {
   id?: string;
   conversation_id?: string;
+  external_message_id?: string | null;
+  parent_message_id?: string | null;
+  children_ids?: string[];
+  branch_id?: string | null;
+  sibling_index?: number;
+  is_active_branch?: boolean;
   sequence_order: number;
   role: MessageRole;
+  raw_sender?: string | null;
   author_name?: string | null;
+  model_name?: string | null;
   content: string;
+  is_chunked?: boolean;
+  chunk_count?: number;
   message_timestamp?: string | null;
   origin_type?: OriginType;
+  attachments?: BackupAttachmentRef[];
 }
 
 export interface Conversation {
@@ -322,6 +348,12 @@ export interface Conversation {
   project_id: string | null;
   project_title?: string | null;
   ai_provider: string;
+  external_conversation_id?: string | null;
+  current_node_id?: string | null;
+  model_name?: string | null;
+  zip_sha256?: string | null;
+  zip_filename?: string | null;
+  source_file?: string | null;
   title: string;
   description: string | null;
   summary: string | null;
@@ -329,8 +361,112 @@ export interface Conversation {
   validation_status: ValidationStatus;
   privacy_level: PrivacyLevel;
   conversation_started_at: string | null;
+  conversation_updated_at?: string | null;
   message_count?: number;
+  attachments?: BackupAttachmentRef[];
   messages?: ConversationMessage[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotebookSourceRecord {
+  id: string;
+  notebook_id: string;
+  external_source_id: string;
+  title: string;
+  source_type: string;
+  zip_entry_path: string | null;
+  mime_type: string | null;
+  file_size_bytes: number | null;
+  sha256_hash: string | null;
+  storage_object_key: string | null;
+  extracted_text: string | null;
+  is_chunked: boolean;
+  chunk_count: number;
+  limitation_note: string | null;
+  created_at: string;
+}
+
+export interface NotebookArtifactRecord {
+  id: string;
+  notebook_id: string;
+  external_artifact_id: string;
+  title: string;
+  artifact_type: string;
+  zip_entry_path: string | null;
+  mime_type: string | null;
+  content_text: string | null;
+  storage_object_key: string | null;
+  origin_type: OriginType;
+  validation_status: ValidationStatus;
+  created_at_iso: string | null;
+  created_at: string;
+}
+
+export interface NotebookRecord {
+  id: string;
+  batch_id: string | null;
+  category_id: string | null;
+  category_name?: string | null;
+  project_id: string | null;
+  project_title?: string | null;
+  external_notebook_id: string;
+  source_platform: 'notebooklm';
+  title: string;
+  description: string | null;
+  folder_path: string;
+  zip_sha256: string | null;
+  origin_type: OriginType;
+  validation_status: ValidationStatus;
+  privacy_level: PrivacyLevel;
+  source_count: number;
+  artifact_count: number;
+  sources?: NotebookSourceRecord[];
+  artifacts?: NotebookArtifactRecord[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BackupImportBatchRecord {
+  id: string;
+  zip_filename: string;
+  zip_size_bytes: number;
+  zip_sha256: string;
+  detected_origin: string;
+  selected_origin: string;
+  detected_platforms: string[];
+  adapter_version: string | null;
+  status: string;
+  category_id: string | null;
+  project_id: string | null;
+  storage_provider: 'gcs' | 'unconfigured';
+  storage_object_key: string | null;
+  gcs_verified_at: string | null;
+  upload_session_id: string | null;
+  upload_committed_bytes: number;
+  total_items_planned: number;
+  completed_items_count: number;
+  completed_external_keys: string[];
+  counts: {
+    analyzedEntries: number;
+    conversationsImported: number;
+    messagesImported: number;
+    notebooksImported: number;
+    notebookSourcesImported: number;
+    notebookArtifactsImported: number;
+    documentsImported: number;
+    attachmentsPreserved: number;
+    skippedCount: number;
+    securityIgnoredCount: number;
+    duplicateCount: number;
+    failedCount: number;
+  };
+  security_ignored_files: Array<{ path: string; reason: string }>;
+  unrecognized_files: string[];
+  warnings: string[];
+  errors: Array<{ itemKey: string; message: string }>;
+  started_at: string;
+  finished_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -411,11 +547,12 @@ export interface DashboardSummary {
     categories: number;
     knowledgeNotes: number;
     decisions: number;
+    notebooks?: number;
     pendingValidation: number;
   };
   recentRecords: Array<{
     id: string;
-    record_type: 'conversation' | 'document' | 'project' | 'knowledge_note' | 'decision';
+    record_type: 'conversation' | 'document' | 'project' | 'knowledge_note' | 'decision' | 'notebook';
     title: string;
     origin_type: OriginType;
     validation_status: ValidationStatus;
@@ -435,7 +572,8 @@ export interface DashboardSummary {
 
 export interface SearchResultItem {
   id: string;
-  record_type: 'conversation' | 'document' | 'project' | 'knowledge_note' | 'decision';
+  record_type: 'conversation' | 'document' | 'project' | 'knowledge_note' | 'decision' | 'notebook';
+  ai_provider?: string | null;
   title: string;
   excerpt: string | null;
   category_id: string | null;

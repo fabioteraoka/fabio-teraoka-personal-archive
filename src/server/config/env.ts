@@ -28,6 +28,16 @@ export interface AppServerConfig {
   gcsBucketName: string | null;
   googleCredentialsConfigured: boolean;
   maxUploadSizeMb: number;
+  maxBackupZipMb?: number;
+  zipLimits?: {
+    maxCompressedBytes: number;
+    maxUncompressedBytes: number;
+    maxEntryCount: number;
+    maxEntryBytes: number;
+    maxExpansionRatio: number;
+    minRatioCheckBytes: number;
+    maxTextChunkBytes: number;
+  };
   geminiApiKeyConfigured: boolean;
   backupEnabled: boolean;
   backupDestinationConfigured: boolean;
@@ -41,6 +51,11 @@ export interface AppServerConfig {
 function cleanEnv(value: string | undefined): string | null {
   const trimmed = value?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  const n = Number.parseInt(value ?? '', 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 declare const __PRODUCTION_BUNDLE__: boolean | undefined;
@@ -93,6 +108,10 @@ export function getServerConfig(): AppServerConfig {
     firebaseClientVars.appId;
 
   const parsedMaxMb = Number.parseInt(process.env.MAX_UPLOAD_SIZE_MB ?? '50', 10);
+  const maxBackupZipMb = Math.min(
+    parsePositiveInt(process.env.MAX_BACKUP_ZIP_MB, 2048),
+    10240
+  );
   const parsedRetentionDays = Number.parseInt(process.env.BACKUP_RETENTION_DAYS ?? '30', 10);
   const parsedMaxAgeHours = Number.parseInt(process.env.BACKUP_MAX_AGE_HOURS ?? '24', 10);
   const backupRunnerToken = cleanEnv(process.env.BACKUP_RUNNER_TOKEN);
@@ -127,6 +146,16 @@ export function getServerConfig(): AppServerConfig {
     gcsBucketName: cleanEnv(process.env.GCS_BUCKET_NAME),
     googleCredentialsConfigured: Boolean(cleanEnv(process.env.GOOGLE_APPLICATION_CREDENTIALS)),
     maxUploadSizeMb: Number.isFinite(parsedMaxMb) && parsedMaxMb > 0 ? Math.min(parsedMaxMb, 250) : 50,
+    maxBackupZipMb,
+    zipLimits: {
+      maxCompressedBytes: maxBackupZipMb * 1024 * 1024,
+      maxUncompressedBytes: parsePositiveInt(process.env.MAX_ZIP_UNCOMPRESSED_MB, 6144) * 1024 * 1024,
+      maxEntryCount: parsePositiveInt(process.env.MAX_ZIP_ENTRY_COUNT, 30000),
+      maxEntryBytes: parsePositiveInt(process.env.MAX_ZIP_ENTRY_MB, 512) * 1024 * 1024,
+      maxExpansionRatio: parsePositiveInt(process.env.MAX_ZIP_EXPANSION_RATIO, 120),
+      minRatioCheckBytes: 2 * 1024 * 1024,
+      maxTextChunkBytes: 180000,
+    },
     geminiApiKeyConfigured: Boolean(cleanEnv(process.env.GEMINI_API_KEY)),
     backupEnabled: cleanEnv(process.env.BACKUP_ENABLED) === 'true',
     backupDestinationConfigured: Boolean(cleanEnv(process.env.BACKUP_DESTINATION)),

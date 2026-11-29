@@ -88,7 +88,7 @@
     },
     "Document": {
       "title": "Document",
-      "description": "Documento preservado com conteúdo extraído, resumo e metadados.",
+      "description": "Documento preservado com conteúdo extraído (com suporte a blocos sem truncamento), resumo e metadados.",
       "type": "object",
       "properties": {
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -97,6 +97,7 @@
         "categoryName": { "type": "string", "maxLength": 160 },
         "projectId": { "type": "string", "maxLength": 128 },
         "projectTitle": { "type": "string", "maxLength": 300 },
+        "sourcePlatform": { "type": "string", "maxLength": 64 },
         "title": { "type": "string", "minLength": 1, "maxLength": 300 },
         "description": { "type": "string", "maxLength": 4000 },
         "documentType": { "type": "string", "maxLength": 80 },
@@ -104,7 +105,11 @@
         "mimeType": { "type": "string", "maxLength": 160 },
         "fileSizeBytes": { "type": "integer" },
         "sha256Hash": { "type": "string", "maxLength": 64 },
+        "storageObjectKey": { "type": "string", "maxLength": 500 },
         "originalContent": { "type": "string", "maxLength": 400000 },
+        "isChunked": { "type": "boolean" },
+        "chunkCount": { "type": "integer" },
+        "limitationNote": { "type": "string", "maxLength": 500 },
         "summary": { "type": "string", "maxLength": 16000 },
         "originType": { "type": "string", "maxLength": 64 },
         "validationStatus": { "type": "string", "maxLength": 64 },
@@ -115,9 +120,22 @@
       },
       "required": ["ownerUid", "title", "documentType", "originType", "validationStatus", "privacyLevel", "createdAt", "updatedAt"]
     },
+    "TextChunk": {
+      "title": "TextChunk",
+      "description": "Bloco ordenado de texto longo para preservar conteúdo integral abaixo do limite de 1 MiB do Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "parentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "chunkIndex": { "type": "integer" },
+        "content": { "type": "string", "minLength": 1, "maxLength": 300000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "parentId", "chunkIndex", "content", "createdAt"]
+    },
     "Conversation": {
       "title": "Conversation",
-      "description": "Conversa preservada de inteligência artificial.",
+      "description": "Conversa preservada de inteligência artificial com metadados de árvore e origem.",
       "type": "object",
       "properties": {
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -127,6 +145,12 @@
         "projectId": { "type": "string", "maxLength": 128 },
         "projectTitle": { "type": "string", "maxLength": 300 },
         "aiProvider": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "externalConversationId": { "type": "string", "maxLength": 200 },
+        "currentNodeId": { "type": "string", "maxLength": 200 },
+        "modelName": { "type": "string", "maxLength": 120 },
+        "zipSha256": { "type": "string", "maxLength": 64 },
+        "zipFilename": { "type": "string", "maxLength": 240 },
+        "sourceFile": { "type": "string", "maxLength": 300 },
         "title": { "type": "string", "minLength": 1, "maxLength": 300 },
         "description": { "type": "string", "maxLength": 4000 },
         "summary": { "type": "string", "maxLength": 16000 },
@@ -134,7 +158,9 @@
         "validationStatus": { "type": "string", "maxLength": 64 },
         "privacyLevel": { "type": "string", "enum": ["private", "restricted", "public_approved"] },
         "conversationStartedAt": { "type": "string", "maxLength": 40 },
+        "conversationUpdatedAt": { "type": "string", "maxLength": 40 },
         "messageCount": { "type": "integer" },
+        "attachments": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -142,20 +168,158 @@
     },
     "ConversationMessage": {
       "title": "ConversationMessage",
-      "description": "Mensagem individual pertencente a uma conversa preservada.",
+      "description": "Mensagem ou ramo pertencente a uma conversa preservada.",
       "type": "object",
       "properties": {
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "conversationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "externalMessageId": { "type": "string", "maxLength": 200 },
+        "parentMessageId": { "type": "string", "maxLength": 200 },
+        "childrenIds": { "type": "array" },
+        "branchId": { "type": "string", "maxLength": 120 },
+        "siblingIndex": { "type": "integer" },
+        "isActiveBranch": { "type": "boolean" },
         "sequenceOrder": { "type": "integer" },
         "role": { "type": "string", "enum": ["user", "assistant", "system", "tool"] },
+        "rawSender": { "type": "string", "maxLength": 80 },
         "authorName": { "type": "string", "maxLength": 160 },
+        "modelName": { "type": "string", "maxLength": 120 },
         "content": { "type": "string", "minLength": 1, "maxLength": 200000 },
+        "isChunked": { "type": "boolean" },
+        "chunkCount": { "type": "integer" },
         "messageTimestamp": { "type": "string", "maxLength": 40 },
         "originType": { "type": "string", "maxLength": 64 },
+        "attachments": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerUid", "conversationId", "sequenceOrder", "role", "content", "createdAt"]
+    },
+    "Notebook": {
+      "title": "Notebook",
+      "description": "Caderno importado do NotebookLM (Google Takeout).",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "batchId": { "type": "string", "maxLength": 128 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 160 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectTitle": { "type": "string", "maxLength": 300 },
+        "externalNotebookId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "sourcePlatform": { "type": "string", "enum": ["notebooklm"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "folderPath": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "zipSha256": { "type": "string", "maxLength": 64 },
+        "originType": { "type": "string", "maxLength": 64 },
+        "validationStatus": { "type": "string", "maxLength": 64 },
+        "privacyLevel": { "type": "string", "enum": ["private", "restricted", "public_approved"] },
+        "sourceCount": { "type": "integer" },
+        "artifactCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "externalNotebookId", "sourcePlatform", "title", "folderPath", "originType", "validationStatus", "privacyLevel", "sourceCount", "artifactCount", "createdAt", "updatedAt"]
+    },
+    "NotebookSource": {
+      "title": "NotebookSource",
+      "description": "Fonte vinculada a um caderno do NotebookLM.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "notebookId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "externalSourceId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "sourceType": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "zipEntryPath": { "type": "string", "maxLength": 500 },
+        "mimeType": { "type": "string", "maxLength": 120 },
+        "fileSizeBytes": { "type": "integer" },
+        "sha256Hash": { "type": "string", "maxLength": 64 },
+        "storageObjectKey": { "type": "string", "maxLength": 500 },
+        "extractedText": { "type": "string", "maxLength": 200000 },
+        "isChunked": { "type": "boolean" },
+        "chunkCount": { "type": "integer" },
+        "limitationNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "notebookId", "externalSourceId", "title", "sourceType", "createdAt"]
+    },
+    "NotebookArtifact": {
+      "title": "NotebookArtifact",
+      "description": "Artefato ou nota gerada dentro de um caderno NotebookLM.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "notebookId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "externalArtifactId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "artifactType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "zipEntryPath": { "type": "string", "maxLength": 500 },
+        "mimeType": { "type": "string", "maxLength": 120 },
+        "contentText": { "type": "string", "maxLength": 200000 },
+        "storageObjectKey": { "type": "string", "maxLength": 500 },
+        "originType": { "type": "string", "maxLength": 64 },
+        "validationStatus": { "type": "string", "maxLength": 64 },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "notebookId", "externalArtifactId", "title", "artifactType", "originType", "validationStatus", "createdAt"]
+    },
+    "BackupImportBatch": {
+      "title": "BackupImportBatch",
+      "description": "Estado persistente e retomável de lote de importação de ZIP de backup de IA.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "zipFilename": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "zipSizeBytes": { "type": "integer" },
+        "zipSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "detectedOrigin": { "type": "string", "maxLength": 40 },
+        "selectedOrigin": { "type": "string", "maxLength": 40 },
+        "detectedPlatforms": { "type": "array" },
+        "adapterVersion": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["analyzing", "ready_to_confirm", "uploading", "awaiting_gcs_verification", "processing", "paused", "completed", "completed_with_warnings", "blocked_gcs_unconfigured", "failed"] },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "storageProvider": { "type": "string", "enum": ["gcs", "unconfigured"] },
+        "storageObjectKey": { "type": "string", "maxLength": 500 },
+        "gcsVerifiedAt": { "type": "string", "maxLength": 40 },
+        "uploadSessionId": { "type": "string", "maxLength": 128 },
+        "uploadCommittedBytes": { "type": "integer" },
+        "totalItemsPlanned": { "type": "integer" },
+        "completedItemsCount": { "type": "integer" },
+        "completedExternalKeys": { "type": "array" },
+        "counts": { "type": "object" },
+        "securityIgnoredFiles": { "type": "array" },
+        "unrecognizedFiles": { "type": "array" },
+        "warnings": { "type": "array" },
+        "errors": { "type": "array" },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "finishedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "zipFilename", "zipSizeBytes", "zipSha256", "detectedOrigin", "selectedOrigin", "status", "storageProvider", "startedAt", "createdAt", "updatedAt"]
+    },
+    "BackupAttachment": {
+      "title": "BackupAttachment",
+      "description": "Referência persistida para anexo preservado no GCS privado durante importação de backup.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "batchId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "zipSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "externalId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "sourcePlatform": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "zipEntryPath": { "type": "string", "maxLength": 500 },
+        "filename": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "sizeBytes": { "type": "integer" },
+        "sha256Hash": { "type": "string", "maxLength": 64 },
+        "storageObjectKey": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "batchId", "zipSha256", "externalId", "sourcePlatform", "filename", "mimeType", "storageObjectKey", "createdAt"]
     },
     "KnowledgeNote": {
       "title": "KnowledgeNote",
@@ -373,13 +537,45 @@
       "schema": { "$ref": "#/entities/Document" },
       "description": "Documentos e textos extraídos."
     },
+    "/documents/{documentId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/TextChunk" },
+      "description": "Blocos ordenados de documentos extensos."
+    },
     "/conversations/{conversationId}": {
       "schema": { "$ref": "#/entities/Conversation" },
       "description": "Conversas preservadas com IAs."
     },
     "/conversations/{conversationId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ConversationMessage" },
-      "description": "Mensagens individuais de cada conversa."
+      "description": "Mensagens e ramos individuais de cada conversa."
+    },
+    "/conversations/{conversationId}/messages/{messageId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/TextChunk" },
+      "description": "Blocos ordenados de mensagens muito extensas."
+    },
+    "/notebooks/{notebookId}": {
+      "schema": { "$ref": "#/entities/Notebook" },
+      "description": "Cadernos NotebookLM importados via Google Takeout."
+    },
+    "/notebooks/{notebookId}/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/NotebookSource" },
+      "description": "Fontes associadas a um caderno NotebookLM."
+    },
+    "/notebooks/{notebookId}/sources/{sourceId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/TextChunk" },
+      "description": "Blocos ordenados de fontes textuais extensas do NotebookLM."
+    },
+    "/notebooks/{notebookId}/artifacts/{artifactId}": {
+      "schema": { "$ref": "#/entities/NotebookArtifact" },
+      "description": "Artefatos e notas geradas em um caderno NotebookLM."
+    },
+    "/backup_import_batches/{batchId}": {
+      "schema": { "$ref": "#/entities/BackupImportBatch" },
+      "description": "Estado persistente e retomável de lotes de importação de backups de IAs."
+    },
+    "/backup_attachments/{attachmentId}": {
+      "schema": { "$ref": "#/entities/BackupAttachment" },
+      "description": "Catálogo privado de anexos de backups preservados no GCS."
     },
     "/knowledge_notes/{noteId}": {
       "schema": { "$ref": "#/entities/KnowledgeNote" },

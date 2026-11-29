@@ -55,6 +55,30 @@ export const RECORD_TYPE_LABELS: Record<string, string> = {
   project: 'Projeto',
   knowledge_note: 'Conhecimento',
   decision: 'Decisão',
+  notebook: 'Caderno NotebookLM',
+};
+
+export const AI_PLATFORM_LABELS: Record<string, string> = {
+  chatgpt: 'ChatGPT',
+  grok: 'Grok',
+  gemini: 'Gemini',
+  notebooklm: 'NotebookLM',
+  google_takeout: 'Google Takeout',
+  claude: 'Claude (futuro)',
+  custom: 'Integração personalizada',
+};
+
+export const BACKUP_BATCH_STATUS_LABELS: Record<string, string> = {
+  analyzing: 'Analisando ZIP',
+  ready_to_confirm: 'Pronto para confirmação',
+  uploading: 'Enviando ao GCS privado',
+  awaiting_gcs_verification: 'Verificando integridade no GCS',
+  processing: 'Importando em lotes',
+  paused: 'Pausado (retomável)',
+  completed: 'Concluído',
+  completed_with_warnings: 'Concluído com avisos',
+  blocked_gcs_unconfigured: 'Bloqueado: GCS não configurado',
+  failed: 'Falhou',
 };
 
 export function formatDateBR(dateValue: string | null | undefined): string {

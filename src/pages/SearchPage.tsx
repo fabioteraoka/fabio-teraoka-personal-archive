@@ -20,6 +20,7 @@ export function SearchPage({ initialQuery = '' }: SearchPageProps) {
   const [projectId, setProjectId] = useState('');
   const [originType, setOriginType] = useState('');
   const [recordType, setRecordType] = useState('');
+  const [aiProvider, setAiProvider] = useState('');
   const [validationStatus, setValidationStatus] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -59,6 +60,7 @@ export function SearchPage({ initialQuery = '' }: SearchPageProps) {
       if (projectId) params.set('projectId', projectId);
       if (originType) params.set('originType', originType);
       if (recordType) params.set('recordType', recordType);
+      if (aiProvider) params.set('aiProvider', aiProvider);
       if (validationStatus) params.set('validationStatus', validationStatus);
       if (dateFrom) params.set('dateFrom', dateFrom);
       if (dateTo) params.set('dateTo', dateTo);
@@ -72,7 +74,7 @@ export function SearchPage({ initialQuery = '' }: SearchPageProps) {
     } finally {
       setLoading(false);
     }
-  }, [q, categoryId, projectId, originType, recordType, validationStatus, dateFrom, dateTo]);
+  }, [q, categoryId, projectId, originType, recordType, aiProvider, validationStatus, dateFrom, dateTo]);
 
   useEffect(() => {
     void executeSearch();
@@ -89,6 +91,7 @@ export function SearchPage({ initialQuery = '' }: SearchPageProps) {
     setProjectId('');
     setOriginType('');
     setRecordType('');
+    setAiProvider('');
     setValidationStatus('');
     setDateFrom('');
     setDateTo('');
@@ -101,7 +104,7 @@ export function SearchPage({ initialQuery = '' }: SearchPageProps) {
           Pesquisa Textual no Arquivo
         </h2>
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          Busca parametrizada em português diretamente no PostgreSQL por palavras-chave, contexto e filtros de rastreabilidade.
+          Busca parametrizada em português por palavras-chave, plataforma de IA, contexto e filtros de rastreabilidade.
         </p>
       </div>
 
@@ -135,7 +138,7 @@ export function SearchPage({ initialQuery = '' }: SearchPageProps) {
           </button>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <select
             aria-label="Filtrar por categoria"
             value={categoryId}
@@ -172,10 +175,26 @@ export function SearchPage({ initialQuery = '' }: SearchPageProps) {
           >
             <option value="">Todos os tipos</option>
             <option value="conversation">Conversa de IA</option>
+            <option value="notebook">Caderno NotebookLM</option>
             <option value="document">Documento</option>
             <option value="project">Projeto</option>
             <option value="knowledge_note">Conhecimento</option>
             <option value="decision">Decisão</option>
+          </select>
+
+          <select
+            aria-label="Filtrar por plataforma de IA"
+            value={aiProvider}
+            onChange={(e) => setAiProvider(e.target.value)}
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+          >
+            <option value="">Todas as plataformas</option>
+            <option value="chatgpt">ChatGPT</option>
+            <option value="grok">Grok</option>
+            <option value="gemini">Gemini</option>
+            <option value="notebooklm">NotebookLM</option>
+            <option value="claude">Claude</option>
+            <option value="custom">Personalizado</option>
           </select>
 
           <select
@@ -205,7 +224,7 @@ export function SearchPage({ initialQuery = '' }: SearchPageProps) {
             <option value="rejected">Descartado</option>
           </select>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 sm:col-span-2">
             <input
               type="date"
               aria-label="Data inicial"
@@ -225,7 +244,7 @@ export function SearchPage({ initialQuery = '' }: SearchPageProps) {
       </form>
 
       {loading ? (
-        <LoadingState label="Pesquisando no PostgreSQL..." />
+        <LoadingState label="Pesquisando no arquivo privado..." />
       ) : error ? (
         <ErrorState message={error} onRetry={() => void executeSearch()} />
       ) : results.length === 0 ? (
@@ -240,8 +259,14 @@ export function SearchPage({ initialQuery = '' }: SearchPageProps) {
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium text-slate-700 dark:text-slate-300">
-                    {RECORD_TYPE_LABELS[item.record_type]}
+                    {RECORD_TYPE_LABELS[item.record_type] ?? item.record_type}
                   </span>
+                  {item.ai_provider && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="uppercase">{item.ai_provider}</span>
+                    </>
+                  )}
                   <span aria-hidden="true">·</span>
                   <span>{ORIGIN_LABELS[item.origin_type]}</span>
                   <span aria-hidden="true">·</span>

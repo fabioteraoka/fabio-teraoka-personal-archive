@@ -612,6 +612,35 @@ test('[Integração] Pipeline de arquivos: impede concluir sem preservação no 
       message: 'GCS não configurado.',
     }),
     storeProcessedArtifact: async () => ({ stored: false, objectKey: null }),
+    verifyBackupStorageReady: async () => ({
+      ready: false,
+      provider: 'unconfigured',
+      bucketName: null,
+      blockerCode: 'GCS_NOT_CONFIGURED',
+      message: 'GCS não configurado.',
+    }),
+    createResumableUploadSession: async () => {
+      throw new Error('GCS_NOT_CONFIGURED');
+    },
+    uploadResumableChunk: async () => {
+      throw new Error('GCS_NOT_CONFIGURED');
+    },
+    queryResumableUploadOffset: async () => ({ completed: false, committedBytes: 0 }),
+    verifyPersistedObject: async ({ objectKey }) => ({
+      persisted: false,
+      objectKey,
+      sizeBytes: 0,
+      contentType: null,
+      etag: null,
+      crc32c: null,
+      md5Hash: null,
+      verifiedAt: new Date().toISOString(),
+    }),
+    readObjectRange: async () => new Uint8Array(0),
+    storeAttachmentObject: async ({ objectKey }) => ({ stored: false, objectKey, sizeBytes: 0 }),
+    openObjectReadStream: async () => {
+      throw new Error('GCS_NOT_CONFIGURED');
+    },
   };
 
   const workingStorage: IStorageService = {

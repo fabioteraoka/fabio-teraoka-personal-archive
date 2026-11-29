@@ -7,6 +7,7 @@ import { PublicShell } from './layouts/PublicShell';
 import { AdminPage } from './pages/AdminPage';
 import { AiIntegrationsPage } from './pages/AiIntegrationsPage';
 import { ArchiveBrowserPage } from './pages/ArchiveBrowserPage';
+import { BackupImporterPage } from './pages/BackupImporterPage';
 import { CategoriesPage } from './pages/CategoriesPage';
 import { ConversationsPage } from './pages/ConversationsPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -32,6 +33,7 @@ const SECTION_PATH_MAP: Record<NavSectionId, string> = {
   categories: '/categorias',
   search: '/pesquisa',
   shares: '/compartilhamentos',
+  backup_imports: '/importar-backups',
   ai_integrations: '/integracoes-ia',
   admin: '/admin',
 };
@@ -40,6 +42,12 @@ function resolveSectionFromPath(pathname: string): NavSectionId {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/integracoes-ia' || clean === '/integracoes-ias' || clean === '/admin/integracoes-ia') {
     return 'ai_integrations';
+  }
+  if (clean === '/importar-backups' || clean === '/importar-backups-ias') {
+    return 'backup_imports';
+  }
+  if (clean === '/notebooklm' || clean === '/cadernos') {
+    return 'documents';
   }
   const match = (Object.entries(SECTION_PATH_MAP) as Array<[NavSectionId, string]>).find(
     ([, routePath]) => routePath === clean
@@ -148,7 +156,17 @@ function AppRouter() {
       {activeSection === 'dashboard' && <DashboardPage onNavigate={handleNavigate} />}
       {activeSection === 'archive' && <ArchiveBrowserPage onNavigate={handleNavigate} />}
       {activeSection === 'conversations' && <ConversationsPage />}
-      {activeSection === 'documents' && <DocumentsPage />}
+      {activeSection === 'documents' && (
+        <DocumentsPage
+          initialTab={
+            window.location.pathname.replace(/\/+$/, '') === '/notebooklm' ||
+            window.location.pathname.replace(/\/+$/, '') === '/cadernos'
+              ? 'notebooks'
+              : 'documents'
+          }
+          onOpenBackupImporter={() => handleNavigate('backup_imports')}
+        />
+      )}
       {activeSection === 'projects' && <ProjectsPage />}
       {activeSection === 'knowledge' && <KnowledgePage />}
       {activeSection === 'decisions' && <DecisionsPage />}
@@ -156,6 +174,7 @@ function AppRouter() {
       {activeSection === 'categories' && <CategoriesPage />}
       {activeSection === 'search' && <SearchPage initialQuery={searchSeed} />}
       {activeSection === 'shares' && <SharesPage />}
+      {activeSection === 'backup_imports' && <BackupImporterPage />}
       {activeSection === 'ai_integrations' && <AiIntegrationsPage />}
       {activeSection === 'admin' && <AdminPage />}
     </AppShell>

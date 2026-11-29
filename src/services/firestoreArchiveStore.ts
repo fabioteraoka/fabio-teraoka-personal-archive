@@ -18,6 +18,8 @@ import type {
   AiIntegrationKey,
   AiSourceApp,
   AuditLog,
+  BackupAttachmentRef,
+  BackupImportBatchRecord,
   BackupOverview,
   BackupRestoreTest,
   BackupRun,
@@ -29,6 +31,9 @@ import type {
   DiagnosticsReport,
   DocumentRecord,
   KnowledgeNote,
+  NotebookArtifactRecord,
+  NotebookRecord,
+  NotebookSourceRecord,
   OriginType,
   PrivacyLevel,
   Project,
@@ -39,6 +44,20 @@ import type {
   SourceRecord,
   ValidationStatus,
 } from '../types/archive';
+import {
+  assertFirestoreDocWithinLimit,
+  makeDeterministicId,
+  paginateArray,
+  SAFE_FIRESTORE_BATCH_MAX_OPS,
+  splitTextIntoChunks,
+} from '../shared/backup/firestoreChunking';
+import { sha256FileIncremental } from '../shared/backup/sha256Stream';
+import type {
+  NormalizedArchiveDocument,
+  NormalizedAttachmentRef,
+  NormalizedConversation,
+  NormalizedNotebook,
+} from '../shared/backup/types';
 import {
   firestoreDatabaseId,
   getCurrentIdToken,
@@ -55,21 +74,28 @@ const FIRESTORE_IMPORTER_REGISTRY = [
     label: 'Exportação ChatGPT (ZIP/JSON)',
     acceptedExtensions: ['.zip', '.json'],
     readyForAutoParse: true,
-    notes: 'Importa conversas exportadas do ChatGPT com cálculo de hash SHA-256 e preservação de metadados.',
+    notes: 'Importa conversas com árvore completa de ramos, mensagens, anexos no GCS e metadados.',
   },
   {
     kind: 'google_takeout',
-    label: 'Google Takeout / Gemini',
+    label: 'Google Takeout (Gemini e NotebookLM)',
     acceptedExtensions: ['.zip', '.json', '.html'],
     readyForAutoParse: true,
-    notes: 'Importa arquivos exportados do Google Takeout / Gemini para indexação e consulta.',
+    notes: 'Separa conversas Gemini e cadernos NotebookLM (fontes e artefatos) com preservação no GCS.',
   },
   {
     kind: 'grok_export',
-    label: 'Exportação Grok',
-    acceptedExtensions: ['.json', '.zip', '.txt'],
+    label: 'Exportação Grok (xAI)',
+    acceptedExtensions: ['.zip', '.json'],
     readyForAutoParse: true,
-    notes: 'Importa conversas exportadas do Grok mantendo origem e trilha de auditoria.',
+    notes: 'Importa prod-grok-backend.json, anexos e bloqueia arquivos sensíveis de auth/faturamento.',
+  },
+  {
+    kind: 'claude_export',
+    label: 'Exportação Claude (futuro)',
+    acceptedExtensions: ['.zip', '.json'],
+    readyForAutoParse: false,
+    notes: 'Contrato de adaptador preparado para implementação futura sem geração de registros falsos.',
   },
   {
     kind: 'pdf',
@@ -89,15 +115,15 @@ const FIRESTORE_IMPORTER_REGISTRY = [
     kind: 'xlsx',
     label: 'Planilha Excel (.xlsx/.csv)',
     acceptedExtensions: ['.xlsx', '.csv'],
-    readyForAutoParse: true,
-    notes: 'Importa planilhas CSV/XLSX com verificação de integridade e catalogação.',
+    readyForAutoParse: false,
+    notes: 'Preserva planilha com hash SHA-256 e catalogação estruturada.',
   },
   {
     kind: 'txt',
     label: 'Texto simples (.txt)',
     acceptedExtensions: ['.txt'],
     readyForAutoParse: true,
-    notes: 'Extrai integralmente o conteúdo UTF-8 e preserva com hash SHA-256.',
+    notes: 'Extrai integralmente o conteúdo UTF-8 sem truncamento e preserva com hash SHA-256.',
   },
   {
     kind: 'markdown',
@@ -364,6 +390,37 @@ function mapSource(id: string, d: Record<string, unknown>): SourceRecord {
   };
 }
 
+function mapAttachmentRefs(raw: unknown): BackupAttachmentRef[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      external_id: String(item.externalId ?? item.external_id ?? ''),
+      zip_entry_path: (item.zipEntryPath ?? item.zip_entry_path ?? null) as string | null,
+      filename: String(item.filename ?? 'anexo'),
+      mime_type: String(item.mimeType ?? item.mime_type ?? 'application/octet-stream'),
+      size_bytes: typeof (item.sizeBytes ?? item.size_bytes) === 'number'
+        ? Number(item.sizeBytes ?? item.size_bytes)
+        : null,
+      sha256_hash: (item.sha256Hash ?? item.sha256_hash ?? null) as string | null,
+      storage_object_key: (item.storageObjectKey ?? item.storage_object_key ?? null) as string | null,
+      source_platform: (item.sourcePlatform ?? item.source_platform ?? undefined) as string | undefined,
+    }));
+}
+
+function serializeAttachmentRefsForFirestore(refs: NormalizedAttachmentRef[]): Array<Record<string, unknown>> {
+  return refs.slice(0, 25).map((r) => ({
+    externalId: r.externalId.slice(0, 120),
+    zipEntryPath: r.zipEntryPath ? r.zipEntryPath.slice(0, 500) : null,
+    filename: r.filename.slice(0, 200),
+    mimeType: r.mimeType.slice(0, 120),
+    sizeBytes: r.sizeBytes,
+    sha256Hash: r.sha256Hash,
+    storageObjectKey: r.storageObjectKey ? r.storageObjectKey.slice(0, 500) : null,
+    sourcePlatform: r.sourcePlatform,
+  }));
+}
+
 function mapDocument(id: string, d: Record<string, unknown>): DocumentRecord {
   return {
     id,
@@ -372,6 +429,7 @@ function mapDocument(id: string, d: Record<string, unknown>): DocumentRecord {
     category_name: (d.categoryName as string | null) ?? null,
     project_id: (d.projectId as string | null) ?? null,
     project_title: (d.projectTitle as string | null) ?? null,
+    source_platform: (d.sourcePlatform as string | null) ?? null,
     title: String(d.title ?? ''),
     description: (d.description as string | null) ?? null,
     document_type: String(d.documentType ?? 'manual'),
@@ -379,9 +437,12 @@ function mapDocument(id: string, d: Record<string, unknown>): DocumentRecord {
     mime_type: (d.mimeType as string | null) ?? null,
     file_size_bytes: typeof d.fileSizeBytes === 'number' ? d.fileSizeBytes : null,
     sha256_hash: (d.sha256Hash as string | null) ?? null,
-    storage_object_key: null,
-    processed_object_key: null,
+    storage_object_key: (d.storageObjectKey as string | null) ?? null,
+    processed_object_key: (d.processedObjectKey as string | null) ?? null,
     original_content: (d.originalContent as string | null) ?? null,
+    is_chunked: Boolean(d.isChunked),
+    chunk_count: typeof d.chunkCount === 'number' ? d.chunkCount : 0,
+    limitation_note: (d.limitationNote as string | null) ?? null,
     summary: (d.summary as string | null) ?? null,
     origin_type: (d.originType as OriginType) ?? 'owner_confirmed',
     validation_status: (d.validationStatus as ValidationStatus) ?? 'validated',
@@ -401,6 +462,12 @@ function mapConversation(id: string, d: Record<string, unknown>): Conversation {
     project_id: (d.projectId as string | null) ?? null,
     project_title: (d.projectTitle as string | null) ?? null,
     ai_provider: String(d.aiProvider ?? 'custom'),
+    external_conversation_id: (d.externalConversationId as string | null) ?? null,
+    current_node_id: (d.currentNodeId as string | null) ?? null,
+    model_name: (d.modelName as string | null) ?? null,
+    zip_sha256: (d.zipSha256 as string | null) ?? null,
+    zip_filename: (d.zipFilename as string | null) ?? null,
+    source_file: (d.sourceFile as string | null) ?? null,
     title: String(d.title ?? ''),
     description: (d.description as string | null) ?? null,
     summary: (d.summary as string | null) ?? null,
@@ -408,7 +475,84 @@ function mapConversation(id: string, d: Record<string, unknown>): Conversation {
     validation_status: (d.validationStatus as ValidationStatus) ?? 'pending',
     privacy_level: (d.privacyLevel as PrivacyLevel) ?? 'private',
     conversation_started_at: (d.conversationStartedAt as string | null) ?? null,
+    conversation_updated_at: (d.conversationUpdatedAt as string | null) ?? null,
     message_count: Number(d.messageCount ?? 0),
+    attachments: mapAttachmentRefs(d.attachments),
+    created_at: toIso(d.createdAt),
+    updated_at: toIso(d.updatedAt),
+  };
+}
+
+function mapNotebook(id: string, d: Record<string, unknown>): NotebookRecord {
+  return {
+    id,
+    batch_id: (d.batchId as string | null) ?? null,
+    category_id: (d.categoryId as string | null) ?? null,
+    category_name: (d.categoryName as string | null) ?? null,
+    project_id: (d.projectId as string | null) ?? null,
+    project_title: (d.projectTitle as string | null) ?? null,
+    external_notebook_id: String(d.externalNotebookId ?? id),
+    source_platform: 'notebooklm',
+    title: String(d.title ?? ''),
+    description: (d.description as string | null) ?? null,
+    folder_path: String(d.folderPath ?? ''),
+    zip_sha256: (d.zipSha256 as string | null) ?? null,
+    origin_type: (d.originType as OriginType) ?? 'extracted_from_document',
+    validation_status: (d.validationStatus as ValidationStatus) ?? 'pending',
+    privacy_level: (d.privacyLevel as PrivacyLevel) ?? 'private',
+    source_count: Number(d.sourceCount ?? 0),
+    artifact_count: Number(d.artifactCount ?? 0),
+    created_at: toIso(d.createdAt),
+    updated_at: toIso(d.updatedAt),
+  };
+}
+
+function mapBackupImportBatch(id: string, d: Record<string, unknown>): BackupImportBatchRecord {
+  const rawCounts = (d.counts as Record<string, unknown> | undefined) ?? {};
+  return {
+    id,
+    zip_filename: String(d.zipFilename ?? ''),
+    zip_size_bytes: Number(d.zipSizeBytes ?? 0),
+    zip_sha256: String(d.zipSha256 ?? ''),
+    detected_origin: String(d.detectedOrigin ?? 'inconclusive'),
+    selected_origin: String(d.selectedOrigin ?? 'auto'),
+    detected_platforms: Array.isArray(d.detectedPlatforms) ? d.detectedPlatforms.map(String) : [],
+    adapter_version: (d.adapterVersion as string | null) ?? null,
+    status: String(d.status ?? 'analyzing'),
+    category_id: (d.categoryId as string | null) ?? null,
+    project_id: (d.projectId as string | null) ?? null,
+    storage_provider: d.storageProvider === 'gcs' ? 'gcs' : 'unconfigured',
+    storage_object_key: (d.storageObjectKey as string | null) ?? null,
+    gcs_verified_at: (d.gcsVerifiedAt as string | null) ?? null,
+    upload_session_id: (d.uploadSessionId as string | null) ?? null,
+    upload_committed_bytes: Number(d.uploadCommittedBytes ?? 0),
+    total_items_planned: Number(d.totalItemsPlanned ?? 0),
+    completed_items_count: Number(d.completedItemsCount ?? 0),
+    completed_external_keys: Array.isArray(d.completedExternalKeys)
+      ? d.completedExternalKeys.map(String)
+      : [],
+    counts: {
+      analyzedEntries: Number(rawCounts.analyzedEntries ?? 0),
+      conversationsImported: Number(rawCounts.conversationsImported ?? 0),
+      messagesImported: Number(rawCounts.messagesImported ?? 0),
+      notebooksImported: Number(rawCounts.notebooksImported ?? 0),
+      notebookSourcesImported: Number(rawCounts.notebookSourcesImported ?? 0),
+      notebookArtifactsImported: Number(rawCounts.notebookArtifactsImported ?? 0),
+      documentsImported: Number(rawCounts.documentsImported ?? 0),
+      attachmentsPreserved: Number(rawCounts.attachmentsPreserved ?? 0),
+      skippedCount: Number(rawCounts.skippedCount ?? 0),
+      securityIgnoredCount: Number(rawCounts.securityIgnoredCount ?? 0),
+      duplicateCount: Number(rawCounts.duplicateCount ?? 0),
+      failedCount: Number(rawCounts.failedCount ?? 0),
+    },
+    security_ignored_files: Array.isArray(d.securityIgnoredFiles)
+      ? (d.securityIgnoredFiles as Array<{ path: string; reason: string }>)
+      : [],
+    unrecognized_files: Array.isArray(d.unrecognizedFiles) ? d.unrecognizedFiles.map(String) : [],
+    warnings: Array.isArray(d.warnings) ? d.warnings.map(String) : [],
+    errors: Array.isArray(d.errors) ? (d.errors as Array<{ itemKey: string; message: string }>) : [],
+    started_at: (d.startedAt as string | null) ?? toIso(d.createdAt),
+    finished_at: (d.finishedAt as string | null) ?? null,
     created_at: toIso(d.createdAt),
     updated_at: toIso(d.updatedAt),
   };
@@ -607,12 +751,13 @@ function sortByCreatedDesc<T extends { created_at: string }>(items: T[]): T[] {
 }
 
 async function buildAllSearchItems(): Promise<SearchResultItem[]> {
-  const [convs, docs, projs, notes, decs] = await Promise.all([
+  const [convs, docs, projs, notes, decs, notebooks] = await Promise.all([
     listOwnerCollection('conversations'),
     listOwnerCollection('documents'),
     listOwnerCollection('projects'),
     listOwnerCollection('knowledge_notes'),
     listOwnerCollection('decisions'),
+    listOwnerCollection('notebooks'),
   ]);
 
   const items: SearchResultItem[] = [];
@@ -621,6 +766,7 @@ async function buildAllSearchItems(): Promise<SearchResultItem[]> {
     items.push({
       id: item.id,
       record_type: 'conversation',
+      ai_provider: item.ai_provider,
       title: item.title,
       excerpt: item.summary || item.description,
       category_id: item.category_id,
@@ -638,8 +784,29 @@ async function buildAllSearchItems(): Promise<SearchResultItem[]> {
     items.push({
       id: item.id,
       record_type: 'document',
+      ai_provider: item.source_platform ?? null,
       title: item.title,
       excerpt: item.summary || item.description || item.original_content?.slice(0, 220) || null,
+      category_id: item.category_id,
+      category_name: item.category_name ?? null,
+      project_id: item.project_id,
+      project_title: item.project_title ?? null,
+      origin_type: item.origin_type,
+      validation_status: item.validation_status,
+      privacy_level: item.privacy_level,
+      created_at: item.created_at,
+    });
+  }
+  for (const nb of notebooks) {
+    const item = mapNotebook(nb.id, nb.data);
+    items.push({
+      id: item.id,
+      record_type: 'notebook',
+      ai_provider: 'notebooklm',
+      title: item.title,
+      excerpt:
+        item.description ||
+        `Caderno NotebookLM (${item.source_count} fontes, ${item.artifact_count} artefatos)`,
       category_id: item.category_id,
       category_name: item.category_name ?? null,
       project_id: item.project_id,
@@ -655,6 +822,7 @@ async function buildAllSearchItems(): Promise<SearchResultItem[]> {
     items.push({
       id: item.id,
       record_type: 'project',
+      ai_provider: null,
       title: item.title,
       excerpt: item.description,
       category_id: item.category_id,
@@ -672,6 +840,7 @@ async function buildAllSearchItems(): Promise<SearchResultItem[]> {
     items.push({
       id: item.id,
       record_type: 'knowledge_note',
+      ai_provider: null,
       title: item.title,
       excerpt: item.confirmed_fact || item.summary || item.interpretation || item.description,
       category_id: item.category_id,
@@ -689,6 +858,7 @@ async function buildAllSearchItems(): Promise<SearchResultItem[]> {
     items.push({
       id: item.id,
       record_type: 'decision',
+      ai_provider: null,
       title: item.title,
       excerpt: item.decision_made,
       category_id: item.category_id,
@@ -703,6 +873,64 @@ async function buildAllSearchItems(): Promise<SearchResultItem[]> {
   }
 
   return sortByCreatedDesc(items);
+}
+
+async function readChunkedTextIfPresent(
+  db: NonNullable<ReturnType<typeof getFirestoreDb>>,
+  uid: string,
+  segments: string[],
+  fallbackInline: string | null,
+  isChunked: boolean
+): Promise<string | null> {
+  if (!isChunked) return fallbackInline;
+  const chunksCol = collection(db, segments[0], ...segments.slice(1), 'chunks');
+  const snap = await getDocs(query(chunksCol, where('ownerUid', '==', uid)));
+  if (snap.empty) return fallbackInline;
+  const ordered = snap.docs
+    .map((d) => ({
+      idx: Number(d.data().chunkIndex ?? 0),
+      content: String(d.data().content ?? ''),
+    }))
+    .sort((a, b) => a.idx - b.idx);
+  return ordered.map((c) => c.content).join('');
+}
+
+class BatchOpFlusher {
+  private readonly db: NonNullable<ReturnType<typeof getFirestoreDb>>;
+  private batch: ReturnType<typeof writeBatch>;
+  private count = 0;
+
+  constructor(db: NonNullable<ReturnType<typeof getFirestoreDb>>) {
+    this.db = db;
+    this.batch = writeBatch(db);
+  }
+
+  set(ref: ReturnType<typeof doc>, data: Record<string, unknown>): void {
+    assertFirestoreDocWithinLimit(data, ref.path);
+    this.batch.set(ref, data);
+    this.count += 1;
+  }
+
+  delete(ref: ReturnType<typeof doc>): void {
+    this.batch.delete(ref);
+    this.count += 1;
+  }
+
+  async flushIfFull(): Promise<void> {
+    if (this.count >= SAFE_FIRESTORE_BATCH_MAX_OPS) {
+      await this.batch.commit();
+      this.batch = writeBatch(this.db);
+      this.count = 0;
+    }
+  }
+
+  async commitRemaining(): Promise<void> {
+    if (this.count > 0) {
+      await this.batch.commit();
+      this.batch = writeBatch(this.db);
+      this.count = 0;
+    }
+  }
 }
 
 export async function handleFirestoreApiRequest<T>(
@@ -782,13 +1010,14 @@ export async function handleFirestoreApiRequest<T>(
 
   // 3. Dashboard
   if (pathname === '/api/dashboard' && method === 'GET') {
-    const [convs, docs, projs, cats, notes, decs, logs] = await Promise.all([
+    const [convs, docs, projs, cats, notes, decs, notebooks, logs] = await Promise.all([
       listOwnerCollection('conversations'),
       listOwnerCollection('documents'),
       listOwnerCollection('projects'),
       listOwnerCollection('categories'),
       listOwnerCollection('knowledge_notes'),
       listOwnerCollection('decisions'),
+      listOwnerCollection('notebooks'),
       listOwnerCollection('audit_logs'),
     ]);
 
@@ -813,6 +1042,7 @@ export async function handleFirestoreApiRequest<T>(
         categories: cats.filter((c) => !c.data.isArchived).length,
         knowledgeNotes: notes.length,
         decisions: decs.length,
+        notebooks: notebooks.length,
         pendingValidation: allItems.filter(
           (i) => i.validation_status === 'pending' || i.validation_status === 'needs_review'
         ).length,
@@ -1029,6 +1259,12 @@ export async function handleFirestoreApiRequest<T>(
     const projectId = (formData.get('project_id') as string | null) || null;
     const file = formData.get('file') as File | null;
 
+    if (file && file.name.toLowerCase().endsWith('.zip')) {
+      throw new Error(
+        'Arquivos ZIP de backup devem ser enviados pela tela "Importar backups de IAs", que preserva o ZIP original no Google Cloud Storage privado antes de extrair.'
+      );
+    }
+
     const { categoryName, projectTitle } = await resolveCategoryAndProjectNames(categoryId, projectId);
 
     let sha256Hash: string | null = null;
@@ -1038,8 +1274,7 @@ export async function handleFirestoreApiRequest<T>(
     let extractedText: string | null = null;
 
     if (file) {
-      const buffer = await file.arrayBuffer();
-      sha256Hash = await sha256Hex(buffer);
+      sha256Hash = await sha256FileIncremental(file);
       fileSizeBytes = file.size;
       originalFilename = file.name;
       mimeType = file.type || 'application/octet-stream';
@@ -1065,12 +1300,17 @@ export async function handleFirestoreApiRequest<T>(
         lowerName.endsWith('.csv');
 
       if (isTextLike) {
-        extractedText = new TextDecoder('utf-8', { fatal: false }).decode(buffer).slice(0, 350000);
+        if (file.size > 32 * 1024 * 1024) {
+          throw new Error('Arquivo textual excede 32 MB para leitura direta; utilize o importador de pacotes.');
+        }
+        extractedText = await file.text();
       }
     }
 
     const sourceId = createDocId();
     const docId = createDocId();
+    const textChunks = extractedText ? splitTextIntoChunks(extractedText) : [];
+    const isChunked = textChunks.length > 1;
     const sourcePayload = {
       ownerUid: uid!,
       categoryId,
@@ -1097,15 +1337,16 @@ export async function handleFirestoreApiRequest<T>(
     };
 
     try {
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'sources', sourceId), sourcePayload);
-      batch.set(doc(db, 'documents', docId), {
+      const flusher = new BatchOpFlusher(db);
+      flusher.set(doc(db, 'sources', sourceId), sourcePayload);
+      flusher.set(doc(db, 'documents', docId), {
         ownerUid: uid!,
         sourceId,
         categoryId,
         categoryName,
         projectId,
         projectTitle,
+        sourcePlatform: null,
         title,
         description,
         documentType: sourceKind,
@@ -1113,7 +1354,10 @@ export async function handleFirestoreApiRequest<T>(
         mimeType,
         fileSizeBytes,
         sha256Hash,
-        originalContent: extractedText,
+        storageObjectKey: null,
+        originalContent: isChunked ? extractedText!.slice(0, 2000) : extractedText,
+        isChunked,
+        chunkCount: textChunks.length,
         summary: extractedText ? extractedText.slice(0, 600) : description,
         originType: extractedText ? 'extracted_from_document' : 'owner_confirmed',
         validationStatus: 'validated',
@@ -1122,30 +1366,74 @@ export async function handleFirestoreApiRequest<T>(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      await batch.commit();
+      await flusher.flushIfFull();
+
+      if (isChunked) {
+        for (let idx = 0; idx < textChunks.length; idx++) {
+          flusher.set(doc(db, 'documents', docId, 'chunks', `chunk_${idx}`), {
+            ownerUid: uid!,
+            parentId: docId,
+            chunkIndex: idx,
+            content: textChunks[idx],
+            createdAt: serverTimestamp(),
+          });
+          await flusher.flushIfFull();
+        }
+      }
+
+      await flusher.commitRemaining();
       await addAuditEntry(
         'source.import',
         'source',
         sourceId,
-        `Importação "${title}" registrada com integridade SHA-256 no Firestore.`
+        `Importação "${title}" registrada com integridade SHA-256${isChunked ? ` (${textChunks.length} blocos)` : ''}.`
       );
       const snap = await getDoc(doc(db, 'sources', sourceId));
       return {
         completed: true,
         duplicate: false,
         source: mapSource(sourceId, snap.data() ?? sourcePayload),
-        storageMessage:
-          'Arquivo validado, hash SHA-256 gerado e conteúdo preservado no Cloud Firestore.',
+        storageMessage: extractedText
+          ? `Conteúdo textual preservado integralmente com SHA-256 (${textChunks.length} bloco(s)).`
+          : 'Metadados e SHA-256 registrados; binários completos requerem GCS privado configurado.',
       } as T;
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `sources/${sourceId}`);
     }
   }
 
-  // 7. Documentos
+  // 7. Documentos (sem truncamento silencioso)
   if (pathname === '/api/documents' && method === 'GET') {
     const rows = await listOwnerCollection('documents');
-    return { items: sortByCreatedDesc(rows.map((r) => mapDocument(r.id, r.data))) } as T;
+    const allItems = sortByCreatedDesc(rows.map((r) => mapDocument(r.id, r.data)));
+    const pageParam = searchParams.get('page');
+    if (pageParam) {
+      const page = Number.parseInt(pageParam, 10) || 1;
+      const pageSize = Number.parseInt(searchParams.get('pageSize') ?? '25', 10) || 25;
+      return paginateArray(allItems, page, pageSize) as T;
+    }
+    return { items: allItems } as T;
+  }
+
+  if (pathname.startsWith('/api/documents/') && method === 'GET') {
+    const { db, uid } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/documents/'.length);
+    try {
+      const snap = await getDoc(doc(db, 'documents', id));
+      if (!snap.exists()) throw new Error('Documento não encontrado.');
+      const mapped = mapDocument(id, snap.data());
+      mapped.original_content = await readChunkedTextIfPresent(
+        db,
+        uid!,
+        ['documents', id],
+        mapped.original_content,
+        Boolean(mapped.is_chunked)
+      );
+      return { item: mapped } as T;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('não encontrado')) throw err;
+      handleFirestoreError(err, OperationType.GET, `documents/${id}`);
+    }
   }
 
   if (pathname === '/api/documents' && method === 'POST') {
@@ -1156,6 +1444,8 @@ export async function handleFirestoreApiRequest<T>(
     const projectId = (bodyObj.project_id as string | null) ?? null;
     const { categoryName, projectTitle } = await resolveCategoryAndProjectNames(categoryId, projectId);
     const content = (bodyObj.original_content as string | null) ?? null;
+    const chunks = content ? splitTextIntoChunks(content) : [];
+    const isChunked = chunks.length > 1;
     const docData = {
       ownerUid: uid!,
       sourceId: null,
@@ -1163,6 +1453,7 @@ export async function handleFirestoreApiRequest<T>(
       categoryName,
       projectId,
       projectTitle,
+      sourcePlatform: null,
       title,
       description: (bodyObj.description as string | null) ?? null,
       documentType: String(bodyObj.document_type ?? 'manual'),
@@ -1170,7 +1461,10 @@ export async function handleFirestoreApiRequest<T>(
       mimeType: null,
       fileSizeBytes: content ? new TextEncoder().encode(content).byteLength : null,
       sha256Hash: content ? await sha256Hex(content) : null,
-      originalContent: content ? content.slice(0, 350000) : null,
+      storageObjectKey: null,
+      originalContent: isChunked ? content!.slice(0, 2000) : content,
+      isChunked,
+      chunkCount: chunks.length,
       summary: (bodyObj.summary as string | null) ?? null,
       originType: (bodyObj.origin_type as OriginType) ?? 'owner_confirmed',
       validationStatus: (bodyObj.validation_status as ValidationStatus) ?? 'validated',
@@ -1180,23 +1474,39 @@ export async function handleFirestoreApiRequest<T>(
       updatedAt: serverTimestamp(),
     };
     try {
-      await setDoc(doc(db, 'documents', id), docData);
+      const flusher = new BatchOpFlusher(db);
+      flusher.set(doc(db, 'documents', id), docData);
+      if (isChunked) {
+        for (let idx = 0; idx < chunks.length; idx++) {
+          flusher.set(doc(db, 'documents', id, 'chunks', `chunk_${idx}`), {
+            ownerUid: uid!,
+            parentId: id,
+            chunkIndex: idx,
+            content: chunks[idx],
+            createdAt: serverTimestamp(),
+          });
+          await flusher.flushIfFull();
+        }
+      }
+      await flusher.commitRemaining();
       await addAuditEntry('document.create', 'document', id, `Documento "${title}" cadastrado.`);
       const snap = await getDoc(doc(db, 'documents', id));
-      return { item: mapDocument(id, snap.data() ?? docData) } as T;
+      return { item: { ...mapDocument(id, snap.data() ?? docData), original_content: content } } as T;
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `documents/${id}`);
     }
   }
 
   if (pathname.startsWith('/api/documents/') && method === 'PUT') {
-    const { db } = requireFirestoreAndUser(true);
+    const { db, uid } = requireFirestoreAndUser(true);
     const id = pathname.slice('/api/documents/'.length);
     const title = String(bodyObj.title ?? '').trim();
     const categoryId = (bodyObj.category_id as string | null) ?? null;
     const projectId = (bodyObj.project_id as string | null) ?? null;
     const { categoryName, projectTitle } = await resolveCategoryAndProjectNames(categoryId, projectId);
     const content = (bodyObj.original_content as string | null) ?? null;
+    const chunks = content ? splitTextIntoChunks(content) : [];
+    const isChunked = chunks.length > 1;
     const nextHash = content ? await sha256Hex(content) : null;
     const nextSize = content ? new TextEncoder().encode(content).byteLength : null;
     try {
@@ -1208,7 +1518,9 @@ export async function handleFirestoreApiRequest<T>(
         title,
         description: (bodyObj.description as string | null) ?? null,
         documentType: String(bodyObj.document_type ?? 'manual'),
-        originalContent: content ? content.slice(0, 350000) : null,
+        originalContent: isChunked ? content!.slice(0, 2000) : content,
+        isChunked,
+        chunkCount: chunks.length,
         fileSizeBytes: nextSize,
         sha256Hash: nextHash,
         summary: (bodyObj.summary as string | null) ?? null,
@@ -1217,21 +1529,50 @@ export async function handleFirestoreApiRequest<T>(
         documentDate: (bodyObj.document_date as string | null) ?? new Date().toISOString().slice(0, 10),
         updatedAt: serverTimestamp(),
       });
+      const existingChunksSnap = await getDocs(
+        query(collection(db, 'documents', id, 'chunks'), where('ownerUid', '==', uid!))
+      );
+      const flusher = new BatchOpFlusher(db);
+      for (const ch of existingChunksSnap.docs) {
+        flusher.delete(ch.ref);
+        await flusher.flushIfFull();
+      }
+      await flusher.commitRemaining();
+
+      if (isChunked) {
+        for (let idx = 0; idx < chunks.length; idx++) {
+          flusher.set(doc(db, 'documents', id, 'chunks', `chunk_${idx}`), {
+            ownerUid: uid!,
+            parentId: id,
+            chunkIndex: idx,
+            content: chunks[idx],
+            createdAt: serverTimestamp(),
+          });
+          await flusher.flushIfFull();
+        }
+        await flusher.commitRemaining();
+      }
       await addAuditEntry('document.update', 'document', id, `Documento "${title}" atualizado.`);
       const snap = await getDoc(doc(db, 'documents', id));
-      return { item: mapDocument(id, snap.data() ?? {}) } as T;
+      return { item: { ...mapDocument(id, snap.data() ?? {}), original_content: content } } as T;
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `documents/${id}`);
     }
   }
 
   if (pathname.startsWith('/api/documents/') && method === 'DELETE') {
-    const { db } = requireFirestoreAndUser(true);
+    const { db, uid } = requireFirestoreAndUser(true);
     const id = pathname.slice('/api/documents/'.length);
     try {
       const existingSnap = await getDoc(doc(db, 'documents', id));
       const docTitle = existingSnap.exists() ? String(existingSnap.data().title ?? id) : id;
-      await deleteDoc(doc(db, 'documents', id));
+      const chunksSnap = await getDocs(
+        query(collection(db, 'documents', id, 'chunks'), where('ownerUid', '==', uid!))
+      );
+      const batch = writeBatch(db);
+      for (const ch of chunksSnap.docs) batch.delete(ch.ref);
+      batch.delete(doc(db, 'documents', id));
+      await batch.commit();
       await addAuditEntry('document.delete', 'document', id, `Documento "${docTitle}" excluído.`);
       return { ok: true } as T;
     } catch (err) {
@@ -1239,10 +1580,37 @@ export async function handleFirestoreApiRequest<T>(
     }
   }
 
-  // 8. Conversas de IA
+  // 8. Conversas de IA (com filtro por plataforma/data, paginação e preservação de ramos)
   if (pathname === '/api/conversations' && method === 'GET') {
     const rows = await listOwnerCollection('conversations');
-    return { items: sortByCreatedDesc(rows.map((r) => mapConversation(r.id, r.data))) } as T;
+    const aiProvider = (searchParams.get('aiProvider') ?? '').trim().toLowerCase();
+    const dateFrom = (searchParams.get('dateFrom') ?? '').trim();
+    const dateTo = (searchParams.get('dateTo') ?? '').trim();
+    const q = (searchParams.get('q') ?? '').trim().toLowerCase();
+
+    let items = sortByCreatedDesc(rows.map((r) => mapConversation(r.id, r.data)));
+    if (aiProvider) {
+      items = items.filter((c) => c.ai_provider.toLowerCase() === aiProvider);
+    }
+    if (dateFrom) {
+      items = items.filter((c) => (c.conversation_started_at ?? c.created_at).slice(0, 10) >= dateFrom);
+    }
+    if (dateTo) {
+      items = items.filter((c) => (c.conversation_started_at ?? c.created_at).slice(0, 10) <= dateTo);
+    }
+    if (q) {
+      items = items.filter((c) =>
+        `${c.title} ${c.summary ?? ''} ${c.description ?? ''} ${c.ai_provider}`.toLowerCase().includes(q)
+      );
+    }
+
+    const pageParam = searchParams.get('page');
+    if (pageParam) {
+      const page = Number.parseInt(pageParam, 10) || 1;
+      const pageSize = Number.parseInt(searchParams.get('pageSize') ?? '25', 10) || 25;
+      return paginateArray(items, page, pageSize) as T;
+    }
+    return { items, total: items.length } as T;
   }
 
   if (pathname.startsWith('/api/conversations/') && method === 'GET') {
@@ -1258,21 +1626,42 @@ export async function handleFirestoreApiRequest<T>(
         where('ownerUid', '==', uid!)
       );
       const msgSnap = await getDocs(msgQuery);
-      const messages: ConversationMessage[] = msgSnap.docs
-        .map((m) => {
+      const messages: ConversationMessage[] = await Promise.all(
+        msgSnap.docs.map(async (m) => {
           const md = m.data();
+          const isChunked = Boolean(md.isChunked);
+          const fullContent = await readChunkedTextIfPresent(
+            db,
+            uid!,
+            ['conversations', id, 'messages', m.id],
+            String(md.content ?? ''),
+            isChunked
+          );
           return {
             id: m.id,
             conversation_id: id,
+            external_message_id: (md.externalMessageId as string | null) ?? null,
+            parent_message_id: (md.parentMessageId as string | null) ?? null,
+            children_ids: Array.isArray(md.childrenIds) ? md.childrenIds.map(String) : [],
+            branch_id: (md.branchId as string | null) ?? null,
+            sibling_index: typeof md.siblingIndex === 'number' ? md.siblingIndex : 0,
+            is_active_branch: md.isActiveBranch === undefined ? true : Boolean(md.isActiveBranch),
             sequence_order: Number(md.sequenceOrder ?? 0),
             role: (md.role as ConversationMessage['role']) ?? 'user',
+            raw_sender: (md.rawSender as string | null) ?? null,
             author_name: (md.authorName as string | null) ?? null,
-            content: String(md.content ?? ''),
+            model_name: (md.modelName as string | null) ?? null,
+            content: fullContent ?? '',
+            is_chunked: isChunked,
+            chunk_count: typeof md.chunkCount === 'number' ? md.chunkCount : isChunked ? 1 : 0,
             message_timestamp: (md.messageTimestamp as string | null) ?? null,
             origin_type: (md.originType as OriginType | undefined) ?? undefined,
+            attachments: mapAttachmentRefs(md.attachments),
           };
         })
-        .sort((a, b) => a.sequence_order - b.sequence_order);
+      );
+
+      messages.sort((a, b) => a.sequence_order - b.sequence_order);
 
       return {
         item: {
@@ -1318,23 +1707,43 @@ export async function handleFirestoreApiRequest<T>(
     };
 
     try {
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'conversations', id), convData);
-      rawMessages.forEach((msg, index) => {
+      const flusher = new BatchOpFlusher(db);
+      flusher.set(doc(db, 'conversations', id), convData);
+      await flusher.flushIfFull();
+      for (let index = 0; index < rawMessages.length; index++) {
+        const msg = rawMessages[index];
         const msgId = createDocId();
-        batch.set(doc(db, 'conversations', id, 'messages', msgId), {
+        const rawText = String(msg.content ?? '');
+        const msgChunks = splitTextIntoChunks(rawText);
+        const isChunked = msgChunks.length > 1;
+        flusher.set(doc(db, 'conversations', id, 'messages', msgId), {
           ownerUid: uid!,
           conversationId: id,
           sequenceOrder: index + 1,
           role: msg.role === 'assistant' || msg.role === 'system' || msg.role === 'tool' ? msg.role : 'user',
           authorName: msg.author_name ?? null,
-          content: String(msg.content ?? '').slice(0, 200000),
+          content: isChunked ? rawText.slice(0, 2000) : rawText,
+          isChunked,
+          chunkCount: msgChunks.length,
           messageTimestamp: null,
           originType: (bodyObj.origin_type as OriginType) ?? 'reported_in_conversation',
           createdAt: serverTimestamp(),
         });
-      });
-      await batch.commit();
+        await flusher.flushIfFull();
+        if (isChunked) {
+          for (let cIdx = 0; cIdx < msgChunks.length; cIdx++) {
+            flusher.set(doc(db, 'conversations', id, 'messages', msgId, 'chunks', `chunk_${cIdx}`), {
+              ownerUid: uid!,
+              parentId: msgId,
+              chunkIndex: cIdx,
+              content: msgChunks[cIdx],
+              createdAt: serverTimestamp(),
+            });
+            await flusher.flushIfFull();
+          }
+        }
+      }
+      await flusher.commitRemaining();
       await addAuditEntry('conversation.create', 'conversation', id, `Conversa "${title}" registrada.`);
       const snap = await getDoc(doc(db, 'conversations', id));
       return { item: mapConversation(id, snap.data() ?? convData) } as T;
@@ -1397,12 +1806,22 @@ export async function handleFirestoreApiRequest<T>(
       const msgSnap = await getDocs(
         query(collection(db, 'conversations', id, 'messages'), where('ownerUid', '==', uid!))
       );
-      const batch = writeBatch(db);
+      const flusher = new BatchOpFlusher(db);
       for (const m of msgSnap.docs) {
-        batch.delete(m.ref);
+        if (m.data().isChunked) {
+          const chunkSnap = await getDocs(
+            query(collection(db, 'conversations', id, 'messages', m.id, 'chunks'), where('ownerUid', '==', uid!))
+          );
+          for (const ch of chunkSnap.docs) {
+            flusher.delete(ch.ref);
+            await flusher.flushIfFull();
+          }
+        }
+        flusher.delete(m.ref);
+        await flusher.flushIfFull();
       }
-      batch.delete(doc(db, 'conversations', id));
-      await batch.commit();
+      flusher.delete(doc(db, 'conversations', id));
+      await flusher.commitRemaining();
       await addAuditEntry('conversation.delete', 'conversation', id, `Conversa "${convTitle}" excluída.`);
       return { ok: true } as T;
     } catch (err) {
@@ -1607,6 +2026,7 @@ export async function handleFirestoreApiRequest<T>(
     const originType = searchParams.get('originType') || '';
     const validationStatus = searchParams.get('validationStatus') || '';
     const recordType = searchParams.get('recordType') || '';
+    const aiProvider = (searchParams.get('aiProvider') || '').trim().toLowerCase();
     const dateFrom = searchParams.get('dateFrom') || '';
     const dateTo = searchParams.get('dateTo') || '';
 
@@ -1616,16 +2036,739 @@ export async function handleFirestoreApiRequest<T>(
       if (originType && item.origin_type !== originType) return false;
       if (validationStatus && item.validation_status !== validationStatus) return false;
       if (recordType && item.record_type !== recordType) return false;
+      if (aiProvider && (item.ai_provider ?? '').toLowerCase() !== aiProvider) return false;
       const day = item.created_at.slice(0, 10);
       if (dateFrom && day < dateFrom) return false;
       if (dateTo && day > dateTo) return false;
       if (q) {
-        const hay = `${item.title} ${item.excerpt ?? ''} ${item.category_name ?? ''} ${item.project_title ?? ''}`.toLowerCase();
+        const hay = `${item.title} ${item.excerpt ?? ''} ${item.category_name ?? ''} ${item.project_title ?? ''} ${item.ai_provider ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
     return { items } as T;
+  }
+
+  // 11.b Cadernos NotebookLM
+  if (pathname === '/api/notebooks' && method === 'GET') {
+    const rows = await listOwnerCollection('notebooks');
+    const q = (searchParams.get('q') ?? '').trim().toLowerCase();
+    let items = sortByCreatedDesc(rows.map((r) => mapNotebook(r.id, r.data)));
+    if (q) {
+      items = items.filter((nb) =>
+        `${nb.title} ${nb.description ?? ''} ${nb.folder_path}`.toLowerCase().includes(q)
+      );
+    }
+    const pageParam = searchParams.get('page');
+    if (pageParam) {
+      const page = Number.parseInt(pageParam, 10) || 1;
+      const pageSize = Number.parseInt(searchParams.get('pageSize') ?? '25', 10) || 25;
+      return paginateArray(items, page, pageSize) as T;
+    }
+    return { items, total: items.length } as T;
+  }
+
+  if (pathname.startsWith('/api/notebooks/') && method === 'GET') {
+    const { db, uid } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/notebooks/'.length);
+    try {
+      const nbSnap = await getDoc(doc(db, 'notebooks', id));
+      if (!nbSnap.exists()) throw new Error('Caderno NotebookLM não encontrado.');
+
+      const [sourcesSnap, artifactsSnap] = await Promise.all([
+        getDocs(query(collection(db, 'notebooks', id, 'sources'), where('ownerUid', '==', uid!))),
+        getDocs(query(collection(db, 'notebooks', id, 'artifacts'), where('ownerUid', '==', uid!))),
+      ]);
+
+      const sources: NotebookSourceRecord[] = await Promise.all(
+        sourcesSnap.docs.map(async (s) => {
+          const sd = s.data();
+          const isChunked = Boolean(sd.isChunked);
+          const fullText = await readChunkedTextIfPresent(
+            db,
+            uid!,
+            ['notebooks', id, 'sources', s.id],
+            (sd.extractedText as string | null) ?? null,
+            isChunked
+          );
+          return {
+            id: s.id,
+            notebook_id: id,
+            external_source_id: String(sd.externalSourceId ?? s.id),
+            title: String(sd.title ?? ''),
+            source_type: String(sd.sourceType ?? 'other'),
+            zip_entry_path: (sd.zipEntryPath as string | null) ?? null,
+            mime_type: (sd.mimeType as string | null) ?? null,
+            file_size_bytes: typeof sd.fileSizeBytes === 'number' ? sd.fileSizeBytes : null,
+            sha256_hash: (sd.sha256Hash as string | null) ?? null,
+            storage_object_key: (sd.storageObjectKey as string | null) ?? null,
+            extracted_text: fullText,
+            is_chunked: isChunked,
+            chunk_count: typeof sd.chunkCount === 'number' ? sd.chunkCount : isChunked ? 1 : 0,
+            limitation_note: (sd.limitationNote as string | null) ?? null,
+            created_at: toIso(sd.createdAt),
+          };
+        })
+      );
+
+      const artifacts: NotebookArtifactRecord[] = artifactsSnap.docs.map((a) => {
+        const ad = a.data();
+        return {
+          id: a.id,
+          notebook_id: id,
+          external_artifact_id: String(ad.externalArtifactId ?? a.id),
+          title: String(ad.title ?? ''),
+          artifact_type: String(ad.artifactType ?? 'generated_note'),
+          zip_entry_path: (ad.zipEntryPath as string | null) ?? null,
+          mime_type: (ad.mimeType as string | null) ?? null,
+          content_text: (ad.contentText as string | null) ?? null,
+          storage_object_key: (ad.storageObjectKey as string | null) ?? null,
+          origin_type: (ad.originType as OriginType) ?? 'ai_generated',
+          validation_status: (ad.validationStatus as ValidationStatus) ?? 'pending',
+          created_at_iso: (ad.createdAtIso as string | null) ?? null,
+          created_at: toIso(ad.createdAt),
+        };
+      });
+
+      return {
+        item: {
+          ...mapNotebook(id, nbSnap.data()),
+          sources: sources.sort((a, b) => a.title.localeCompare(b.title)),
+          artifacts: artifacts.sort((a, b) => a.title.localeCompare(b.title)),
+        },
+      } as T;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('não encontrado')) throw err;
+      handleFirestoreError(err, OperationType.GET, `notebooks/${id}`);
+    }
+  }
+
+  // 11.c Lotes persistentes de importação de backups de IAs (retomáveis e idempotentes)
+  if (pathname === '/api/backup-batches' && method === 'GET') {
+    const rows = await listOwnerCollection('backup_import_batches');
+    const items = sortByCreatedDesc(rows.map((r) => mapBackupImportBatch(r.id, r.data)));
+    return { items } as T;
+  }
+
+  if (pathname.startsWith('/api/backup-batches/') && method === 'GET') {
+    const { db } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/backup-batches/'.length);
+    try {
+      const snap = await getDoc(doc(db, 'backup_import_batches', id));
+      if (!snap.exists()) throw new Error('Lote de importação não encontrado.');
+      return { item: mapBackupImportBatch(id, snap.data()) } as T;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('não encontrado')) throw err;
+      handleFirestoreError(err, OperationType.GET, `backup_import_batches/${id}`);
+    }
+  }
+
+  if (pathname === '/api/backup-batches' && method === 'POST') {
+    const { db, uid } = requireFirestoreAndUser(true);
+    const zipSha256 = String(bodyObj.zip_sha256 ?? '').trim().toLowerCase();
+    const existingBatches = await listOwnerCollection('backup_import_batches');
+    const existingCompleted = existingBatches.find(
+      (b) =>
+        b.data.zipSha256 === zipSha256 &&
+        (b.data.status === 'completed' || b.data.status === 'completed_with_warnings')
+    );
+    const existingResumable = existingBatches.find(
+      (b) =>
+        b.data.zipSha256 === zipSha256 &&
+        (b.data.status === 'paused' ||
+          b.data.status === 'uploading' ||
+          b.data.status === 'processing' ||
+          b.data.status === 'awaiting_gcs_verification')
+    );
+
+    if (existingCompleted && !bodyObj.force_new_batch) {
+      return {
+        item: mapBackupImportBatch(existingCompleted.id, existingCompleted.data),
+        duplicateCompleted: true,
+        resumable: false,
+      } as T;
+    }
+
+    if (existingResumable && !bodyObj.force_new_batch) {
+      return {
+        item: mapBackupImportBatch(existingResumable.id, existingResumable.data),
+        duplicateCompleted: false,
+        resumable: true,
+      } as T;
+    }
+
+    const batchId = makeDeterministicId('batch', uid!, zipSha256, String(Date.now()));
+    const nowIso = new Date().toISOString();
+    const payload: Record<string, unknown> = {
+      ownerUid: uid!,
+      zipFilename: String(bodyObj.zip_filename ?? 'backup.zip').slice(0, 240),
+      zipSizeBytes: Number(bodyObj.zip_size_bytes ?? 0),
+      zipSha256,
+      detectedOrigin: String(bodyObj.detected_origin ?? 'inconclusive'),
+      selectedOrigin: String(bodyObj.selected_origin ?? 'auto'),
+      detectedPlatforms: Array.isArray(bodyObj.detected_platforms)
+        ? bodyObj.detected_platforms.map(String).slice(0, 10)
+        : [],
+      adapterVersion: (bodyObj.adapter_version as string | null) ?? null,
+      status: String(bodyObj.status ?? 'uploading'),
+      categoryId: (bodyObj.category_id as string | null) ?? null,
+      projectId: (bodyObj.project_id as string | null) ?? null,
+      storageProvider: bodyObj.storage_provider === 'gcs' ? 'gcs' : 'unconfigured',
+      storageObjectKey: (bodyObj.storage_object_key as string | null) ?? null,
+      gcsVerifiedAt: (bodyObj.gcs_verified_at as string | null) ?? null,
+      uploadSessionId: (bodyObj.upload_session_id as string | null) ?? null,
+      uploadCommittedBytes: Number(bodyObj.upload_committed_bytes ?? 0),
+      totalItemsPlanned: Number(bodyObj.total_items_planned ?? 0),
+      completedItemsCount: 0,
+      completedExternalKeys: [],
+      counts: {
+        analyzedEntries: Number((bodyObj.counts as Record<string, unknown> | undefined)?.analyzedEntries ?? 0),
+        conversationsImported: 0,
+        messagesImported: 0,
+        notebooksImported: 0,
+        notebookSourcesImported: 0,
+        notebookArtifactsImported: 0,
+        documentsImported: 0,
+        attachmentsPreserved: 0,
+        skippedCount: 0,
+        securityIgnoredCount: Number((bodyObj.counts as Record<string, unknown> | undefined)?.securityIgnoredCount ?? 0),
+        duplicateCount: 0,
+        failedCount: 0,
+      },
+      securityIgnoredFiles: Array.isArray(bodyObj.security_ignored_files)
+        ? bodyObj.security_ignored_files.slice(0, 100)
+        : [],
+      unrecognizedFiles: Array.isArray(bodyObj.unrecognized_files)
+        ? bodyObj.unrecognized_files.slice(0, 200)
+        : [],
+      warnings: Array.isArray(bodyObj.warnings) ? bodyObj.warnings.slice(0, 100) : [],
+      errors: [],
+      startedAt: nowIso,
+      finishedAt: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    try {
+      assertFirestoreDocWithinLimit(payload, `backup_import_batches/${batchId}`);
+      await setDoc(doc(db, 'backup_import_batches', batchId), payload);
+      await addAuditEntry(
+        'backup_batch.create',
+        'backup_import_batch',
+        batchId,
+        `Lote de importação iniciado para "${payload.zipFilename}" (${zipSha256.slice(0, 12)}).`
+      );
+      const snap = await getDoc(doc(db, 'backup_import_batches', batchId));
+      return {
+        item: mapBackupImportBatch(batchId, snap.data() ?? payload),
+        duplicateCompleted: false,
+        resumable: false,
+      } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `backup_import_batches/${batchId}`);
+    }
+  }
+
+  if (pathname.startsWith('/api/backup-batches/') && pathname.endsWith('/commit-normalized') && method === 'POST') {
+    const { db, uid } = requireFirestoreAndUser(true);
+    const batchId = pathname.slice('/api/backup-batches/'.length, -'/commit-normalized'.length);
+    const batchSnap = await getDoc(doc(db, 'backup_import_batches', batchId));
+    if (!batchSnap.exists()) throw new Error('Lote de importação não encontrado.');
+
+    const batchState = mapBackupImportBatch(batchId, batchSnap.data());
+    const completedSet = new Set(batchState.completed_external_keys);
+    const categoryId = (bodyObj.category_id as string | null) ?? batchState.category_id ?? null;
+    const projectId = (bodyObj.project_id as string | null) ?? batchState.project_id ?? null;
+    const { categoryName, projectTitle } = await resolveCategoryAndProjectNames(categoryId, projectId);
+    const zipSha256 = batchState.zip_sha256;
+
+    const conversations = Array.isArray(bodyObj.conversations)
+      ? (bodyObj.conversations as NormalizedConversation[])
+      : [];
+    const notebooks = Array.isArray(bodyObj.notebooks)
+      ? (bodyObj.notebooks as NormalizedNotebook[])
+      : [];
+    const documents = Array.isArray(bodyObj.documents)
+      ? (bodyObj.documents as NormalizedArchiveDocument[])
+      : [];
+    const attachments = Array.isArray(bodyObj.attachments)
+      ? (bodyObj.attachments as NormalizedAttachmentRef[])
+      : [];
+
+    const [existingConvs, existingNbs, existingDocs, existingAtts] = await Promise.all([
+      listOwnerCollection('conversations'),
+      listOwnerCollection('notebooks'),
+      listOwnerCollection('documents'),
+      listOwnerCollection('backup_attachments'),
+    ]);
+    const existingConvIds = new Set(existingConvs.map((r) => r.id));
+    const existingNbIds = new Set(existingNbs.map((r) => r.id));
+    const existingDocIds = new Set(existingDocs.map((r) => r.id));
+    const existingAttIds = new Set(existingAtts.map((r) => r.id));
+
+    const flusher = new BatchOpFlusher(db);
+    let conversationsAdded = 0;
+    let messagesAdded = 0;
+    let notebooksAdded = 0;
+    let sourcesAdded = 0;
+    let artifactsAdded = 0;
+    let documentsAdded = 0;
+    let attachmentsAdded = 0;
+    let duplicatesSkipped = 0;
+    const itemErrors: Array<{ itemKey: string; message: string }> = [];
+
+    for (const conv of conversations) {
+      const extKey = `conv:${conv.sourcePlatform}:${conv.externalConversationId}`;
+      if (completedSet.has(extKey)) {
+        duplicatesSkipped += 1;
+        continue;
+      }
+      try {
+        const convId = makeDeterministicId('conv', uid!, conv.sourcePlatform, conv.externalConversationId);
+        const convAlreadyExists = existingConvIds.has(convId);
+        let existingMsgIds = new Set<string>();
+        if (convAlreadyExists) {
+          const existingMsgSnap = await getDocs(
+            query(collection(db, 'conversations', convId, 'messages'), where('ownerUid', '==', uid!))
+          );
+          existingMsgIds = new Set(existingMsgSnap.docs.map((m) => m.id));
+          if (existingMsgIds.size >= conv.messages.length) {
+            completedSet.add(extKey);
+            duplicatesSkipped += 1;
+            continue;
+          }
+        } else {
+          const convPayload: Record<string, unknown> = {
+            ownerUid: uid!,
+            sourceId: batchId,
+            categoryId,
+            categoryName,
+            projectId,
+            projectTitle,
+            aiProvider: conv.sourcePlatform,
+            externalConversationId: conv.externalConversationId.slice(0, 200),
+            currentNodeId: conv.currentNodeId ? conv.currentNodeId.slice(0, 200) : null,
+            modelName: conv.modelName ? conv.modelName.slice(0, 120) : null,
+            zipSha256,
+            zipFilename: batchState.zip_filename.slice(0, 240),
+            sourceFile: typeof conv.rawMetadata?.sourceFile === 'string' ? conv.rawMetadata.sourceFile.slice(0, 300) : null,
+            title: conv.title.slice(0, 300),
+            description: conv.description ? conv.description.slice(0, 2000) : null,
+            summary: conv.summary ? conv.summary.slice(0, 4000) : null,
+            originType: conv.originType,
+            validationStatus: conv.validationStatus,
+            privacyLevel: conv.privacyLevel,
+            conversationStartedAt: conv.conversationStartedAt,
+            conversationUpdatedAt: conv.conversationUpdatedAt,
+            messageCount: conv.messages.length,
+            attachments: serializeAttachmentRefsForFirestore(conv.attachments),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          flusher.set(doc(db, 'conversations', convId), convPayload);
+          existingConvIds.add(convId);
+          await flusher.flushIfFull();
+        }
+
+        for (const msg of conv.messages) {
+          const msgId = makeDeterministicId('msg', convId, msg.externalMessageId, String(msg.sequenceOrder));
+          if (existingMsgIds.has(msgId)) continue;
+          const msgChunks = splitTextIntoChunks(msg.content);
+          const isChunked = msgChunks.length > 1;
+          const msgPayload: Record<string, unknown> = {
+            ownerUid: uid!,
+            conversationId: convId,
+            externalMessageId: msg.externalMessageId.slice(0, 200),
+            parentMessageId: msg.parentMessageId ? msg.parentMessageId.slice(0, 200) : null,
+            childrenIds: msg.childrenIds.slice(0, 50).map((c) => c.slice(0, 200)),
+            branchId: msg.branchId ? msg.branchId.slice(0, 120) : null,
+            siblingIndex: msg.siblingIndex,
+            isActiveBranch: msg.isActiveBranch,
+            sequenceOrder: msg.sequenceOrder,
+            role: msg.role,
+            rawSender: msg.rawSender ? msg.rawSender.slice(0, 80) : null,
+            authorName: msg.authorName ? msg.authorName.slice(0, 160) : null,
+            modelName: msg.modelName ? msg.modelName.slice(0, 120) : null,
+            content: isChunked ? msg.content.slice(0, 2000) : msg.content,
+            isChunked,
+            chunkCount: msgChunks.length,
+            messageTimestamp: msg.messageTimestamp,
+            originType: msg.originType,
+            attachments: serializeAttachmentRefsForFirestore(msg.attachments),
+            createdAt: serverTimestamp(),
+          };
+          flusher.set(doc(db, 'conversations', convId, 'messages', msgId), msgPayload);
+          await flusher.flushIfFull();
+
+          if (isChunked) {
+            for (let cIdx = 0; cIdx < msgChunks.length; cIdx++) {
+              flusher.set(
+                doc(db, 'conversations', convId, 'messages', msgId, 'chunks', `chunk_${cIdx}`),
+                {
+                  ownerUid: uid!,
+                  parentId: msgId,
+                  chunkIndex: cIdx,
+                  content: msgChunks[cIdx],
+                  createdAt: serverTimestamp(),
+                }
+              );
+              await flusher.flushIfFull();
+            }
+          }
+          messagesAdded += 1;
+        }
+
+        completedSet.add(extKey);
+        if (!convAlreadyExists) {
+          conversationsAdded += 1;
+        }
+      } catch (convErr) {
+        itemErrors.push({
+          itemKey: extKey,
+          message: convErr instanceof Error ? convErr.message : String(convErr),
+        });
+      }
+    }
+
+    for (const nb of notebooks) {
+      const extKey = `nb:${nb.externalNotebookId}`;
+      if (completedSet.has(extKey)) {
+        duplicatesSkipped += 1;
+        continue;
+      }
+      try {
+        const nbId = makeDeterministicId('nb', uid!, nb.externalNotebookId);
+        const nbAlreadyExists = existingNbIds.has(nbId);
+        let existingSrcIds = new Set<string>();
+        let existingArtIds = new Set<string>();
+        if (nbAlreadyExists) {
+          const [srcSnap, artSnap] = await Promise.all([
+            getDocs(query(collection(db, 'notebooks', nbId, 'sources'), where('ownerUid', '==', uid!))),
+            getDocs(query(collection(db, 'notebooks', nbId, 'artifacts'), where('ownerUid', '==', uid!))),
+          ]);
+          existingSrcIds = new Set(srcSnap.docs.map((s) => s.id));
+          existingArtIds = new Set(artSnap.docs.map((a) => a.id));
+          if (existingSrcIds.size >= nb.sources.length && existingArtIds.size >= nb.artifacts.length) {
+            completedSet.add(extKey);
+            duplicatesSkipped += 1;
+            continue;
+          }
+        } else {
+          flusher.set(doc(db, 'notebooks', nbId), {
+            ownerUid: uid!,
+            batchId,
+            categoryId,
+            categoryName,
+            projectId,
+            projectTitle,
+            externalNotebookId: nb.externalNotebookId.slice(0, 200),
+            sourcePlatform: 'notebooklm',
+            title: nb.title.slice(0, 300),
+            description: nb.description ? nb.description.slice(0, 2000) : null,
+            folderPath: nb.folderPath.slice(0, 500),
+            zipSha256,
+            originType: nb.originType,
+            validationStatus: nb.validationStatus,
+            privacyLevel: nb.privacyLevel,
+            sourceCount: nb.sources.length,
+            artifactCount: nb.artifacts.length,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          existingNbIds.add(nbId);
+          await flusher.flushIfFull();
+        }
+
+        for (const src of nb.sources) {
+          const srcId = makeDeterministicId('nsrc', nbId, src.externalSourceId);
+          if (existingSrcIds.has(srcId)) continue;
+          const srcChunks = src.extractedText ? splitTextIntoChunks(src.extractedText) : [];
+          const isChunked = srcChunks.length > 1;
+          flusher.set(doc(db, 'notebooks', nbId, 'sources', srcId), {
+            ownerUid: uid!,
+            notebookId: nbId,
+            externalSourceId: src.externalSourceId.slice(0, 200),
+            title: src.title.slice(0, 300),
+            sourceType: src.sourceType.slice(0, 60),
+            zipEntryPath: src.zipEntryPath ? src.zipEntryPath.slice(0, 500) : null,
+            mimeType: src.mimeType ? src.mimeType.slice(0, 120) : null,
+            fileSizeBytes: src.fileSizeBytes,
+            sha256Hash: src.sha256Hash,
+            storageObjectKey: src.storageObjectKey ? src.storageObjectKey.slice(0, 500) : null,
+            extractedText: isChunked ? src.extractedText!.slice(0, 2000) : src.extractedText,
+            isChunked,
+            chunkCount: srcChunks.length,
+            limitationNote: src.limitationNote ? src.limitationNote.slice(0, 500) : null,
+            createdAt: serverTimestamp(),
+          });
+          await flusher.flushIfFull();
+          if (isChunked) {
+            for (let cIdx = 0; cIdx < srcChunks.length; cIdx++) {
+              flusher.set(
+                doc(db, 'notebooks', nbId, 'sources', srcId, 'chunks', `chunk_${cIdx}`),
+                {
+                  ownerUid: uid!,
+                  parentId: srcId,
+                  chunkIndex: cIdx,
+                  content: srcChunks[cIdx],
+                  createdAt: serverTimestamp(),
+                }
+              );
+              await flusher.flushIfFull();
+            }
+          }
+          sourcesAdded += 1;
+        }
+
+        for (const art of nb.artifacts) {
+          const artId = makeDeterministicId('nart', nbId, art.externalArtifactId);
+          if (existingArtIds.has(artId)) continue;
+          flusher.set(doc(db, 'notebooks', nbId, 'artifacts', artId), {
+            ownerUid: uid!,
+            notebookId: nbId,
+            externalArtifactId: art.externalArtifactId.slice(0, 200),
+            title: art.title.slice(0, 300),
+            artifactType: art.artifactType.slice(0, 80),
+            zipEntryPath: art.zipEntryPath ? art.zipEntryPath.slice(0, 500) : null,
+            mimeType: art.mimeType ? art.mimeType.slice(0, 120) : null,
+            contentText: art.contentText ? art.contentText.slice(0, 180000) : null,
+            storageObjectKey: art.storageObjectKey ? art.storageObjectKey.slice(0, 500) : null,
+            originType: art.originType,
+            validationStatus: art.validationStatus,
+            createdAtIso: art.createdAtIso,
+            createdAt: serverTimestamp(),
+          });
+          await flusher.flushIfFull();
+          artifactsAdded += 1;
+        }
+
+        completedSet.add(extKey);
+        if (!nbAlreadyExists) {
+          notebooksAdded += 1;
+        }
+      } catch (nbErr) {
+        itemErrors.push({
+          itemKey: extKey,
+          message: nbErr instanceof Error ? nbErr.message : String(nbErr),
+        });
+      }
+    }
+
+    for (const d of documents) {
+      const extKey = `doc:${d.sourcePlatform}:${d.externalDocId}`;
+      if (completedSet.has(extKey)) {
+        duplicatesSkipped += 1;
+        continue;
+      }
+      try {
+        const docId = makeDeterministicId('bdoc', uid!, d.sourcePlatform, d.externalDocId);
+        if (existingDocIds.has(docId)) {
+          completedSet.add(extKey);
+          duplicatesSkipped += 1;
+          continue;
+        }
+        const docChunks = d.originalContent ? splitTextIntoChunks(d.originalContent) : [];
+        const isChunked = docChunks.length > 1;
+        flusher.set(doc(db, 'documents', docId), {
+          ownerUid: uid!,
+          sourceId: batchId,
+          categoryId,
+          categoryName,
+          projectId,
+          projectTitle,
+          sourcePlatform: d.sourcePlatform,
+          title: d.title.slice(0, 300),
+          description: d.limitationNote ?? `Extraído do pacote de backup (${d.sourcePlatform}).`,
+          documentType: d.documentType.slice(0, 80),
+          originalFilename: d.zipEntryPath ? d.zipEntryPath.split('/').pop() ?? null : null,
+          mimeType: d.mimeType,
+          fileSizeBytes: d.fileSizeBytes,
+          sha256Hash: d.sha256Hash,
+          storageObjectKey: d.storageObjectKey,
+          originalContent: isChunked ? d.originalContent!.slice(0, 2000) : d.originalContent,
+          isChunked,
+          chunkCount: docChunks.length,
+          limitationNote: d.limitationNote,
+          summary: d.summary ? d.summary.slice(0, 1000) : null,
+          originType: d.originType,
+          validationStatus: d.validationStatus,
+          privacyLevel: d.privacyLevel,
+          documentDate: d.documentDate,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        existingDocIds.add(docId);
+        await flusher.flushIfFull();
+
+        if (isChunked) {
+          for (let cIdx = 0; cIdx < docChunks.length; cIdx++) {
+            flusher.set(doc(db, 'documents', docId, 'chunks', `chunk_${cIdx}`), {
+              ownerUid: uid!,
+              parentId: docId,
+              chunkIndex: cIdx,
+              content: docChunks[cIdx],
+              createdAt: serverTimestamp(),
+            });
+            await flusher.flushIfFull();
+          }
+        }
+        completedSet.add(extKey);
+        documentsAdded += 1;
+      } catch (docErr) {
+        itemErrors.push({
+          itemKey: extKey,
+          message: docErr instanceof Error ? docErr.message : String(docErr),
+        });
+      }
+    }
+
+    for (const att of attachments) {
+      if (!att.storageObjectKey) continue;
+      const extKey = `att:${att.sourcePlatform}:${att.externalId}`;
+      if (completedSet.has(extKey)) continue;
+      try {
+        const attId = makeDeterministicId('batt', uid!, zipSha256.slice(0, 12), att.externalId);
+        if (existingAttIds.has(attId)) {
+          completedSet.add(extKey);
+          continue;
+        }
+        flusher.set(doc(db, 'backup_attachments', attId), {
+          ownerUid: uid!,
+          batchId,
+          zipSha256,
+          externalId: att.externalId.slice(0, 200),
+          sourcePlatform: att.sourcePlatform,
+          zipEntryPath: att.zipEntryPath ? att.zipEntryPath.slice(0, 500) : null,
+          filename: att.filename.slice(0, 240),
+          mimeType: att.mimeType.slice(0, 120),
+          sizeBytes: att.sizeBytes,
+          sha256Hash: att.sha256Hash,
+          storageObjectKey: att.storageObjectKey.slice(0, 500),
+          createdAt: serverTimestamp(),
+        });
+        existingAttIds.add(attId);
+        await flusher.flushIfFull();
+        completedSet.add(extKey);
+        attachmentsAdded += 1;
+      } catch (attErr) {
+        itemErrors.push({
+          itemKey: extKey,
+          message: attErr instanceof Error ? attErr.message : String(attErr),
+        });
+      }
+    }
+
+    await flusher.commitRemaining();
+
+    const mergedKeys = Array.from(completedSet).slice(0, 8000);
+    const nextCounts = {
+      ...batchState.counts,
+      conversationsImported: batchState.counts.conversationsImported + conversationsAdded,
+      messagesImported: batchState.counts.messagesImported + messagesAdded,
+      notebooksImported: batchState.counts.notebooksImported + notebooksAdded,
+      notebookSourcesImported: batchState.counts.notebookSourcesImported + sourcesAdded,
+      notebookArtifactsImported: batchState.counts.notebookArtifactsImported + artifactsAdded,
+      documentsImported: batchState.counts.documentsImported + documentsAdded,
+      attachmentsPreserved: batchState.counts.attachmentsPreserved + attachmentsAdded,
+      duplicateCount: batchState.counts.duplicateCount + duplicatesSkipped,
+      failedCount: batchState.counts.failedCount + itemErrors.length,
+    };
+
+    const batchUpdate: Record<string, unknown> = {
+      completedItemsCount: mergedKeys.length,
+      completedExternalKeys: mergedKeys,
+      counts: nextCounts,
+      errors: [...batchState.errors, ...itemErrors].slice(0, 200),
+      updatedAt: serverTimestamp(),
+    };
+    await updateDoc(doc(db, 'backup_import_batches', batchId), batchUpdate);
+
+    return {
+      ok: true,
+      committed: {
+        conversationsAdded,
+        messagesAdded,
+        notebooksAdded,
+        sourcesAdded,
+        artifactsAdded,
+        documentsAdded,
+        attachmentsAdded,
+        duplicatesSkipped,
+        errors: itemErrors,
+      },
+      counts: nextCounts,
+    } as T;
+  }
+
+  if (pathname.startsWith('/api/backup-batches/') && method === 'PATCH') {
+    const { db } = requireFirestoreAndUser(true);
+    const id = pathname.slice('/api/backup-batches/'.length);
+    const updates: Record<string, unknown> = {
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof bodyObj.status === 'string') updates.status = bodyObj.status;
+    if (typeof bodyObj.selected_origin === 'string') updates.selectedOrigin = bodyObj.selected_origin;
+    if (typeof bodyObj.detected_origin === 'string') updates.detectedOrigin = bodyObj.detected_origin;
+    if (Array.isArray(bodyObj.detected_platforms)) {
+      updates.detectedPlatforms = bodyObj.detected_platforms.map(String).slice(0, 10);
+    }
+    if (typeof bodyObj.adapter_version === 'string') updates.adapterVersion = bodyObj.adapter_version;
+    if (typeof bodyObj.category_id === 'string' || bodyObj.category_id === null) {
+      updates.categoryId = bodyObj.category_id;
+    }
+    if (typeof bodyObj.project_id === 'string' || bodyObj.project_id === null) {
+      updates.projectId = bodyObj.project_id;
+    }
+    if (typeof bodyObj.storage_provider === 'string') updates.storageProvider = bodyObj.storage_provider;
+    if (typeof bodyObj.storage_object_key === 'string' || bodyObj.storage_object_key === null) {
+      updates.storageObjectKey = bodyObj.storage_object_key;
+    }
+    if (typeof bodyObj.gcs_verified_at === 'string' || bodyObj.gcs_verified_at === null) {
+      updates.gcsVerifiedAt = bodyObj.gcs_verified_at;
+    }
+    if (typeof bodyObj.upload_session_id === 'string' || bodyObj.upload_session_id === null) {
+      updates.uploadSessionId = bodyObj.upload_session_id;
+    }
+    if (typeof bodyObj.upload_committed_bytes === 'number') {
+      updates.uploadCommittedBytes = bodyObj.upload_committed_bytes;
+    }
+    if (typeof bodyObj.total_items_planned === 'number') {
+      updates.totalItemsPlanned = bodyObj.total_items_planned;
+    }
+    if (bodyObj.counts && typeof bodyObj.counts === 'object') {
+      updates.counts = bodyObj.counts;
+    }
+    if (Array.isArray(bodyObj.security_ignored_files)) {
+      updates.securityIgnoredFiles = bodyObj.security_ignored_files.slice(0, 100);
+    }
+    if (Array.isArray(bodyObj.unrecognized_files)) {
+      updates.unrecognizedFiles = bodyObj.unrecognized_files.slice(0, 200);
+    }
+    if (Array.isArray(bodyObj.warnings)) {
+      updates.warnings = bodyObj.warnings.slice(0, 100);
+    }
+    if (Array.isArray(bodyObj.errors)) {
+      updates.errors = bodyObj.errors.slice(0, 200);
+    }
+    if (typeof bodyObj.finished_at === 'string' || bodyObj.finished_at === null) {
+      updates.finishedAt = bodyObj.finished_at;
+    }
+
+    try {
+      await updateDoc(doc(db, 'backup_import_batches', id), updates);
+      if (bodyObj.status === 'completed' || bodyObj.status === 'completed_with_warnings') {
+        await addAuditEntry(
+          'backup_batch.completed',
+          'backup_import_batch',
+          id,
+          `Lote de importação concluído (status: ${String(bodyObj.status)}).`
+        );
+      }
+      const snap = await getDoc(doc(db, 'backup_import_batches', id));
+      return { item: mapBackupImportBatch(id, snap.data() ?? {}) } as T;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `backup_import_batches/${id}`);
+    }
   }
 
   // 12. Compartilhamentos seletivos

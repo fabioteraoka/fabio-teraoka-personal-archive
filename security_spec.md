@@ -2,12 +2,12 @@
 
 ## 1. Invariantes de Dados
 
-1. **Isolamento privado por padrão:** Todo registro privado (`categories`, `projects`, `sources`, `documents`, `conversations`, `knowledge_notes`, `decisions`, `shares`, `audit_logs`, `ai_keys`, `ai_ingestion_queue`, `backup_runs`, `backup_restore_tests`, `backup_alerts`) exige `ownerUid == request.auth.uid` e conta Google verificada (`email_verified == true`, `email == "fteraoka@gmail.com"`).
+1. **Isolamento privado por padrão:** Todo registro privado (`categories`, `projects`, `sources`, `documents`, `conversations`, `notebooks`, `backup_import_batches`, `backup_attachments`, `knowledge_notes`, `decisions`, `shares`, `audit_logs`, `ai_keys`, `ai_ingestion_queue`, `backup_runs`, `backup_restore_tests`, `backup_alerts`) exige `ownerUid == request.auth.uid` e conta Google verificada (`email_verified == true`, `email == "fteraoka@gmail.com"`).
 2. **Projeção pública higienizada:** Leituras anônimas/públicas acessam exclusivamente `/public_shares/{shareToken}` sem PII, somente quando `revokedAt == null` (e `isListedPublicly == true` para listagem).
-3. **Subcoleção com Master Gate:** Mensagens em `/conversations/{conversationId}/messages/{messageId}` validam `get()` da conversa pai pertence ao `request.auth.uid` em gravações e leituras unitárias.
+3. **Subcoleção com Master Gate:** Mensagens em `/conversations/{conversationId}/messages/{messageId}`, fontes/artefatos em `/notebooks/{notebookId}/...` e blocos `/chunks/{chunkId}` validam `get()`/`existsAfter()` do documento pai pertencente ao `request.auth.uid`.
 4. **Integridade temporal e imutabilidade:** `createdAt` e `ownerUid` são imutáveis após criação; `createdAt` e `updatedAt` exigem `request.time`.
 5. **Quarentena de IA:** Itens em `/ai_ingestion_queue/{itemId}` só podem nascer com `originType == "ai_generated"` e `reviewStatus == "pending_review"`, e a transição terminal (`approved` ou `rejected`) exige revisão explícita do proprietário.
-6. **Auditoria imutável:** Registros em `/audit_logs/{logId}` não podem ser atualizados ou excluídos após criação.
+6. **Auditoria imutável e exclusão de segredos em backups:** Registros em `/audit_logs/{logId}` não podem ser atualizados ou excluídos após criação; arquivos sensíveis de autenticação/sessão/faturamento em ZIPs (ex.: `prod-mc-auth-mgmt-api.json`, `prod-mc-billing.json`) são bloqueados antes de qualquer persistência no Firestore ou GCS.
 
 ## 2. Payloads Adversariais ("Dirty Dozen")
 

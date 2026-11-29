@@ -43,6 +43,14 @@ service cloud.firestore {
       return !(key in data) || data[key] == null || data[key] is int;
     }
 
+    function isOptionalBool(data, key) {
+      return !(key in data) || data[key] == null || data[key] is bool;
+    }
+
+    function isOptionalList(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is list && data[key].size() <= maxLen);
+    }
+
     function isValidPrivacy(val) {
       return val in ['private', 'restricted', 'public_approved'];
     }
@@ -132,13 +140,14 @@ service cloud.firestore {
 
     function isValidDocument(data) {
       return data.keys().hasAll(['ownerUid', 'title', 'documentType', 'originType', 'validationStatus', 'privacyLevel', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerUid', 'sourceId', 'categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'documentType', 'originalFilename', 'mimeType', 'fileSizeBytes', 'sha256Hash', 'originalContent', 'summary', 'originType', 'validationStatus', 'privacyLevel', 'documentDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'sourceId', 'categoryId', 'categoryName', 'projectId', 'projectTitle', 'sourcePlatform', 'title', 'description', 'documentType', 'originalFilename', 'mimeType', 'fileSizeBytes', 'sha256Hash', 'storageObjectKey', 'originalContent', 'isChunked', 'chunkCount', 'limitationNote', 'summary', 'originType', 'validationStatus', 'privacyLevel', 'documentDate', 'createdAt', 'updatedAt'])
         && data.ownerUid == request.auth.uid
         && isOptionalString(data, 'sourceId', 128)
         && isOptionalString(data, 'categoryId', 128)
         && isOptionalString(data, 'categoryName', 160)
         && isOptionalString(data, 'projectId', 128)
         && isOptionalString(data, 'projectTitle', 300)
+        && isOptionalString(data, 'sourcePlatform', 64)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
         && isOptionalString(data, 'description', 4000)
         && data.documentType is string && data.documentType.size() >= 1 && data.documentType.size() <= 80
@@ -146,7 +155,11 @@ service cloud.firestore {
         && isOptionalString(data, 'mimeType', 160)
         && isOptionalInt(data, 'fileSizeBytes')
         && isOptionalString(data, 'sha256Hash', 64)
+        && isOptionalString(data, 'storageObjectKey', 500)
         && isOptionalString(data, 'originalContent', 400000)
+        && isOptionalBool(data, 'isChunked')
+        && isOptionalInt(data, 'chunkCount')
+        && isOptionalString(data, 'limitationNote', 1000)
         && isOptionalString(data, 'summary', 16000)
         && isValidOrigin(data.originType)
         && isValidValidationStatus(data.validationStatus)
@@ -158,7 +171,7 @@ service cloud.firestore {
 
     function isValidConversation(data) {
       return data.keys().hasAll(['ownerUid', 'aiProvider', 'title', 'originType', 'validationStatus', 'privacyLevel', 'messageCount', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerUid', 'sourceId', 'categoryId', 'categoryName', 'projectId', 'projectTitle', 'aiProvider', 'title', 'description', 'summary', 'originType', 'validationStatus', 'privacyLevel', 'conversationStartedAt', 'messageCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'sourceId', 'categoryId', 'categoryName', 'projectId', 'projectTitle', 'aiProvider', 'externalConversationId', 'currentNodeId', 'modelName', 'zipSha256', 'zipFilename', 'sourceFile', 'title', 'description', 'summary', 'originType', 'validationStatus', 'privacyLevel', 'conversationStartedAt', 'conversationUpdatedAt', 'messageCount', 'attachments', 'createdAt', 'updatedAt'])
         && data.ownerUid == request.auth.uid
         && isOptionalString(data, 'sourceId', 128)
         && isOptionalString(data, 'categoryId', 128)
@@ -166,6 +179,12 @@ service cloud.firestore {
         && isOptionalString(data, 'projectId', 128)
         && isOptionalString(data, 'projectTitle', 300)
         && data.aiProvider is string && data.aiProvider.size() >= 1 && data.aiProvider.size() <= 80
+        && isOptionalString(data, 'externalConversationId', 200)
+        && isOptionalString(data, 'currentNodeId', 200)
+        && isOptionalString(data, 'modelName', 120)
+        && isOptionalString(data, 'zipSha256', 64)
+        && isOptionalString(data, 'zipFilename', 240)
+        && isOptionalString(data, 'sourceFile', 300)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
         && isOptionalString(data, 'description', 4000)
         && isOptionalString(data, 'summary', 16000)
@@ -173,22 +192,45 @@ service cloud.firestore {
         && isValidValidationStatus(data.validationStatus)
         && isValidPrivacy(data.privacyLevel)
         && isOptionalString(data, 'conversationStartedAt', 40)
+        && isOptionalString(data, 'conversationUpdatedAt', 40)
         && data.messageCount is int && data.messageCount >= 0
+        && isOptionalList(data, 'attachments', 25)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidConversationMessage(data, convId) {
       return data.keys().hasAll(['ownerUid', 'conversationId', 'sequenceOrder', 'role', 'content', 'createdAt'])
-        && data.keys().hasOnly(['ownerUid', 'conversationId', 'sequenceOrder', 'role', 'authorName', 'content', 'messageTimestamp', 'originType', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'conversationId', 'externalMessageId', 'parentMessageId', 'childrenIds', 'branchId', 'siblingIndex', 'isActiveBranch', 'sequenceOrder', 'role', 'rawSender', 'authorName', 'modelName', 'content', 'isChunked', 'chunkCount', 'messageTimestamp', 'originType', 'attachments', 'createdAt'])
         && data.ownerUid == request.auth.uid
         && data.conversationId == convId
+        && isOptionalString(data, 'externalMessageId', 200)
+        && isOptionalString(data, 'parentMessageId', 200)
+        && isOptionalList(data, 'childrenIds', 50)
+        && isOptionalString(data, 'branchId', 120)
+        && isOptionalInt(data, 'siblingIndex')
+        && isOptionalBool(data, 'isActiveBranch')
         && data.sequenceOrder is int && data.sequenceOrder >= 0
         && data.role in ['user', 'assistant', 'system', 'tool']
+        && isOptionalString(data, 'rawSender', 80)
         && isOptionalString(data, 'authorName', 160)
-        && data.content is string && data.content.size() >= 1 && data.content.size() <= 200000
+        && isOptionalString(data, 'modelName', 120)
+        && data.content is string && data.content.size() <= 200000
+        && isOptionalBool(data, 'isChunked')
+        && isOptionalInt(data, 'chunkCount')
         && isOptionalString(data, 'messageTimestamp', 40)
         && (!('originType' in data) || data.originType == null || isValidOrigin(data.originType))
+        && isOptionalList(data, 'attachments', 25)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTextChunk(data, expectedParentId) {
+      return data.keys().hasAll(['ownerUid', 'parentId', 'chunkIndex', 'content', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'parentId', 'chunkIndex', 'content', 'createdAt'])
+        && data.ownerUid == request.auth.uid
+        && data.parentId == expectedParentId
+        && data.chunkIndex is int && data.chunkIndex >= 0
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 220000
         && data.createdAt is timestamp;
     }
 
@@ -360,6 +402,118 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidNotebook(data) {
+      return data.keys().hasAll(['ownerUid', 'externalNotebookId', 'sourcePlatform', 'title', 'folderPath', 'originType', 'validationStatus', 'privacyLevel', 'sourceCount', 'artifactCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'batchId', 'categoryId', 'categoryName', 'projectId', 'projectTitle', 'externalNotebookId', 'sourcePlatform', 'title', 'description', 'folderPath', 'zipSha256', 'originType', 'validationStatus', 'privacyLevel', 'sourceCount', 'artifactCount', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && isOptionalString(data, 'batchId', 128)
+        && isOptionalString(data, 'categoryId', 128)
+        && isOptionalString(data, 'categoryName', 160)
+        && isOptionalString(data, 'projectId', 128)
+        && isOptionalString(data, 'projectTitle', 300)
+        && data.externalNotebookId is string && data.externalNotebookId.size() >= 1 && data.externalNotebookId.size() <= 200
+        && data.sourcePlatform == 'notebooklm'
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && isOptionalString(data, 'description', 2000)
+        && data.folderPath is string && data.folderPath.size() <= 500
+        && isOptionalString(data, 'zipSha256', 64)
+        && isValidOrigin(data.originType)
+        && isValidValidationStatus(data.validationStatus)
+        && isValidPrivacy(data.privacyLevel)
+        && data.sourceCount is int && data.sourceCount >= 0
+        && data.artifactCount is int && data.artifactCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotebookSource(data, notebookId) {
+      return data.keys().hasAll(['ownerUid', 'notebookId', 'externalSourceId', 'title', 'sourceType', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'notebookId', 'externalSourceId', 'title', 'sourceType', 'zipEntryPath', 'mimeType', 'fileSizeBytes', 'sha256Hash', 'storageObjectKey', 'extractedText', 'isChunked', 'chunkCount', 'limitationNote', 'createdAt'])
+        && data.ownerUid == request.auth.uid
+        && data.notebookId == notebookId
+        && data.externalSourceId is string && data.externalSourceId.size() >= 1 && data.externalSourceId.size() <= 200
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && data.sourceType is string && data.sourceType.size() >= 1 && data.sourceType.size() <= 60
+        && isOptionalString(data, 'zipEntryPath', 500)
+        && isOptionalString(data, 'mimeType', 120)
+        && isOptionalInt(data, 'fileSizeBytes')
+        && isOptionalString(data, 'sha256Hash', 64)
+        && isOptionalString(data, 'storageObjectKey', 500)
+        && isOptionalString(data, 'extractedText', 220000)
+        && isOptionalBool(data, 'isChunked')
+        && isOptionalInt(data, 'chunkCount')
+        && isOptionalString(data, 'limitationNote', 1000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotebookArtifact(data, notebookId) {
+      return data.keys().hasAll(['ownerUid', 'notebookId', 'externalArtifactId', 'title', 'artifactType', 'originType', 'validationStatus', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'notebookId', 'externalArtifactId', 'title', 'artifactType', 'zipEntryPath', 'mimeType', 'contentText', 'storageObjectKey', 'originType', 'validationStatus', 'createdAtIso', 'createdAt'])
+        && data.ownerUid == request.auth.uid
+        && data.notebookId == notebookId
+        && data.externalArtifactId is string && data.externalArtifactId.size() >= 1 && data.externalArtifactId.size() <= 200
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 300
+        && data.artifactType is string && data.artifactType.size() >= 1 && data.artifactType.size() <= 80
+        && isOptionalString(data, 'zipEntryPath', 500)
+        && isOptionalString(data, 'mimeType', 120)
+        && isOptionalString(data, 'contentText', 220000)
+        && isOptionalString(data, 'storageObjectKey', 500)
+        && isValidOrigin(data.originType)
+        && isValidValidationStatus(data.validationStatus)
+        && isOptionalString(data, 'createdAtIso', 40)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBackupImportBatch(data) {
+      return data.keys().hasAll(['ownerUid', 'zipFilename', 'zipSizeBytes', 'zipSha256', 'detectedOrigin', 'selectedOrigin', 'status', 'storageProvider', 'counts', 'startedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'zipFilename', 'zipSizeBytes', 'zipSha256', 'detectedOrigin', 'selectedOrigin', 'detectedPlatforms', 'adapterVersion', 'status', 'categoryId', 'projectId', 'storageProvider', 'storageObjectKey', 'gcsVerifiedAt', 'uploadSessionId', 'uploadCommittedBytes', 'totalItemsPlanned', 'completedItemsCount', 'completedExternalKeys', 'counts', 'securityIgnoredFiles', 'unrecognizedFiles', 'warnings', 'errors', 'startedAt', 'finishedAt', 'createdAt', 'updatedAt'])
+        && data.ownerUid == request.auth.uid
+        && data.zipFilename is string && data.zipFilename.size() >= 1 && data.zipFilename.size() <= 240
+        && data.zipSizeBytes is int && data.zipSizeBytes >= 0
+        && data.zipSha256 is string && data.zipSha256.size() == 64 && data.zipSha256.matches('^[a-f0-9]{64}$')
+        && data.detectedOrigin is string && data.detectedOrigin.size() >= 1 && data.detectedOrigin.size() <= 64
+        && data.selectedOrigin is string && data.selectedOrigin.size() >= 1 && data.selectedOrigin.size() <= 64
+        && isOptionalList(data, 'detectedPlatforms', 10)
+        && isOptionalString(data, 'adapterVersion', 64)
+        && data.status in ['analyzing', 'ready_to_confirm', 'uploading', 'awaiting_gcs_verification', 'processing', 'paused', 'completed', 'completed_with_warnings', 'failed', 'blocked_storage', 'blocked_gcs_unconfigured']
+        && isOptionalString(data, 'categoryId', 128)
+        && isOptionalString(data, 'projectId', 128)
+        && data.storageProvider in ['gcs', 'unconfigured']
+        && isOptionalString(data, 'storageObjectKey', 500)
+        && isOptionalString(data, 'gcsVerifiedAt', 40)
+        && isOptionalString(data, 'uploadSessionId', 128)
+        && isOptionalInt(data, 'uploadCommittedBytes')
+        && isOptionalInt(data, 'totalItemsPlanned')
+        && isOptionalInt(data, 'completedItemsCount')
+        && isOptionalList(data, 'completedExternalKeys', 8000)
+        && data.counts is map
+        && isOptionalList(data, 'securityIgnoredFiles', 100)
+        && isOptionalList(data, 'unrecognizedFiles', 200)
+        && isOptionalList(data, 'warnings', 100)
+        && isOptionalList(data, 'errors', 200)
+        && data.startedAt is string && data.startedAt.size() <= 40
+        && isOptionalString(data, 'finishedAt', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBackupAttachment(data) {
+      return data.keys().hasAll(['ownerUid', 'batchId', 'zipSha256', 'externalId', 'sourcePlatform', 'filename', 'mimeType', 'sizeBytes', 'sha256Hash', 'storageObjectKey', 'createdAt'])
+        && data.keys().hasOnly(['ownerUid', 'batchId', 'zipSha256', 'externalId', 'sourcePlatform', 'zipEntryPath', 'filename', 'mimeType', 'sizeBytes', 'sha256Hash', 'storageObjectKey', 'createdAt'])
+        && data.ownerUid == request.auth.uid
+        && data.batchId is string && data.batchId.size() >= 1 && data.batchId.size() <= 128
+        && data.zipSha256 is string && data.zipSha256.size() == 64 && data.zipSha256.matches('^[a-f0-9]{64}$')
+        && data.externalId is string && data.externalId.size() >= 1 && data.externalId.size() <= 200
+        && data.sourcePlatform is string && data.sourcePlatform.size() >= 1 && data.sourcePlatform.size() <= 64
+        && isOptionalString(data, 'zipEntryPath', 500)
+        && data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 240
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120
+        && data.sizeBytes is int && data.sizeBytes >= 0
+        && data.sha256Hash is string && data.sha256Hash.size() == 64 && data.sha256Hash.matches('^[a-f0-9]{64}$')
+        && data.storageObjectKey is string && data.storageObjectKey.size() >= 1 && data.storageObjectKey.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
     // Sonda de conectividade (sem dados sensíveis)
     match /test/connection {
       allow get: if true;
@@ -447,8 +601,27 @@ service cloud.firestore {
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'documentType', 'originalContent', 'fileSizeBytes', 'sha256Hash', 'summary', 'validationStatus', 'privacyLevel', 'documentDate', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'documentType', 'originalContent', 'isChunked', 'chunkCount', 'limitationNote', 'fileSizeBytes', 'sha256Hash', 'summary', 'validationStatus', 'privacyLevel', 'documentDate', 'updatedAt']);
       allow delete: if isValidId(documentId) && isAdmin() && existing().ownerUid == request.auth.uid;
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(documentId) && isValidId(chunkId) && isAdmin()
+          && exists(/databases/$(database)/documents/documents/$(documentId))
+          && get(/databases/$(database)/documents/documents/$(documentId)).data.ownerUid == request.auth.uid
+          && existing().ownerUid == request.auth.uid;
+        allow list: if isValidId(documentId) && isVerifiedGoogleOwner()
+          && resource.data.ownerUid == request.auth.uid;
+        allow create: if isValidId(documentId) && isValidId(chunkId) && isAdmin()
+          && isValidTextChunk(incoming(), documentId)
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/documents/$(documentId))
+          && getAfter(/databases/$(database)/documents/documents/$(documentId)).data.ownerUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(documentId) && isValidId(chunkId) && isAdmin()
+          && exists(/databases/$(database)/documents/documents/$(documentId))
+          && get(/databases/$(database)/documents/documents/$(documentId)).data.ownerUid == request.auth.uid
+          && existing().ownerUid == request.auth.uid;
+      }
     }
 
     match /conversations/{conversationId} {
@@ -464,7 +637,7 @@ service cloud.firestore {
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'aiProvider', 'title', 'description', 'summary', 'validationStatus', 'privacyLevel', 'conversationStartedAt', 'messageCount', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'aiProvider', 'title', 'description', 'summary', 'validationStatus', 'privacyLevel', 'conversationStartedAt', 'conversationUpdatedAt', 'messageCount', 'updatedAt']);
       allow delete: if isValidId(conversationId) && isAdmin() && existing().ownerUid == request.auth.uid;
 
       match /messages/{messageId} {
@@ -484,6 +657,25 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/conversations/$(conversationId))
           && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid
           && existing().ownerUid == request.auth.uid;
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(conversationId) && isValidId(messageId) && isValidId(chunkId) && isAdmin()
+            && exists(/databases/$(database)/documents/conversations/$(conversationId))
+            && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid
+            && existing().ownerUid == request.auth.uid;
+          allow list: if isValidId(conversationId) && isValidId(messageId) && isVerifiedGoogleOwner()
+            && resource.data.ownerUid == request.auth.uid;
+          allow create: if isValidId(conversationId) && isValidId(messageId) && isValidId(chunkId) && isAdmin()
+            && isValidTextChunk(incoming(), messageId)
+            && incoming().createdAt == request.time
+            && existsAfter(/databases/$(database)/documents/conversations/$(conversationId))
+            && getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid;
+          allow update: if false;
+          allow delete: if isValidId(conversationId) && isValidId(messageId) && isValidId(chunkId) && isAdmin()
+            && exists(/databases/$(database)/documents/conversations/$(conversationId))
+            && get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerUid == request.auth.uid
+            && existing().ownerUid == request.auth.uid;
+        }
       }
     }
 
@@ -623,6 +815,108 @@ service cloud.firestore {
         && isValidBackupRestoreTest(incoming())
         && incoming().createdAt == request.time;
       allow update, delete: if false;
+    }
+
+    match /notebooks/{notebookId} {
+      allow get: if isValidId(notebookId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(notebookId) && isAdmin()
+        && isValidNotebook(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(notebookId) && isAdmin()
+        && isValidNotebook(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['categoryId', 'categoryName', 'projectId', 'projectTitle', 'title', 'description', 'validationStatus', 'privacyLevel', 'sourceCount', 'artifactCount', 'updatedAt']);
+      allow delete: if isValidId(notebookId) && isAdmin() && existing().ownerUid == request.auth.uid;
+
+      match /sources/{sourceId} {
+        allow get: if isValidId(notebookId) && isValidId(sourceId) && isAdmin()
+          && exists(/databases/$(database)/documents/notebooks/$(notebookId))
+          && get(/databases/$(database)/documents/notebooks/$(notebookId)).data.ownerUid == request.auth.uid
+          && existing().ownerUid == request.auth.uid;
+        allow list: if isValidId(notebookId) && isVerifiedGoogleOwner()
+          && resource.data.ownerUid == request.auth.uid;
+        allow create: if isValidId(notebookId) && isValidId(sourceId) && isAdmin()
+          && isValidNotebookSource(incoming(), notebookId)
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/notebooks/$(notebookId))
+          && getAfter(/databases/$(database)/documents/notebooks/$(notebookId)).data.ownerUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(notebookId) && isValidId(sourceId) && isAdmin()
+          && exists(/databases/$(database)/documents/notebooks/$(notebookId))
+          && get(/databases/$(database)/documents/notebooks/$(notebookId)).data.ownerUid == request.auth.uid
+          && existing().ownerUid == request.auth.uid;
+
+        match /chunks/{chunkId} {
+          allow get: if isValidId(notebookId) && isValidId(sourceId) && isValidId(chunkId) && isAdmin()
+            && exists(/databases/$(database)/documents/notebooks/$(notebookId))
+            && get(/databases/$(database)/documents/notebooks/$(notebookId)).data.ownerUid == request.auth.uid
+            && existing().ownerUid == request.auth.uid;
+          allow list: if isValidId(notebookId) && isValidId(sourceId) && isVerifiedGoogleOwner()
+            && resource.data.ownerUid == request.auth.uid;
+          allow create: if isValidId(notebookId) && isValidId(sourceId) && isValidId(chunkId) && isAdmin()
+            && isValidTextChunk(incoming(), sourceId)
+            && incoming().createdAt == request.time
+            && existsAfter(/databases/$(database)/documents/notebooks/$(notebookId))
+            && getAfter(/databases/$(database)/documents/notebooks/$(notebookId)).data.ownerUid == request.auth.uid;
+          allow update: if false;
+          allow delete: if isValidId(notebookId) && isValidId(sourceId) && isValidId(chunkId) && isAdmin()
+            && exists(/databases/$(database)/documents/notebooks/$(notebookId))
+            && get(/databases/$(database)/documents/notebooks/$(notebookId)).data.ownerUid == request.auth.uid
+            && existing().ownerUid == request.auth.uid;
+        }
+      }
+
+      match /artifacts/{artifactId} {
+        allow get: if isValidId(notebookId) && isValidId(artifactId) && isAdmin()
+          && exists(/databases/$(database)/documents/notebooks/$(notebookId))
+          && get(/databases/$(database)/documents/notebooks/$(notebookId)).data.ownerUid == request.auth.uid
+          && existing().ownerUid == request.auth.uid;
+        allow list: if isValidId(notebookId) && isVerifiedGoogleOwner()
+          && resource.data.ownerUid == request.auth.uid;
+        allow create: if isValidId(notebookId) && isValidId(artifactId) && isAdmin()
+          && isValidNotebookArtifact(incoming(), notebookId)
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/notebooks/$(notebookId))
+          && getAfter(/databases/$(database)/documents/notebooks/$(notebookId)).data.ownerUid == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(notebookId) && isValidId(artifactId) && isAdmin()
+          && exists(/databases/$(database)/documents/notebooks/$(notebookId))
+          && get(/databases/$(database)/documents/notebooks/$(notebookId)).data.ownerUid == request.auth.uid
+          && existing().ownerUid == request.auth.uid;
+      }
+    }
+
+    match /backup_import_batches/{batchId} {
+      allow get: if isValidId(batchId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(batchId) && isAdmin()
+        && isValidBackupImportBatch(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(batchId) && isAdmin()
+        && isValidBackupImportBatch(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().zipSha256 == existing().zipSha256
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['selectedOrigin', 'detectedOrigin', 'detectedPlatforms', 'adapterVersion', 'status', 'categoryId', 'projectId', 'storageProvider', 'storageObjectKey', 'gcsVerifiedAt', 'uploadSessionId', 'uploadCommittedBytes', 'totalItemsPlanned', 'completedItemsCount', 'completedExternalKeys', 'counts', 'securityIgnoredFiles', 'unrecognizedFiles', 'warnings', 'errors', 'finishedAt', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /backup_attachments/{attachmentId} {
+      allow get: if isValidId(attachmentId) && isAdmin() && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedGoogleOwner() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(attachmentId) && isAdmin()
+        && isValidBackupAttachment(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(attachmentId) && isAdmin() && existing().ownerUid == request.auth.uid;
     }
   }
 }

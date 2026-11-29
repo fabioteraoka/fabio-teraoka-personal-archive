@@ -4,6 +4,7 @@ import helmet from 'helmet';
 import { getServerConfig } from './src/server/config/env.ts';
 import { runMigrations } from './src/server/database/migrator.ts';
 import { closePool, isDatabaseConfigured } from './src/server/database/pool.ts';
+import { backupImportRoutes } from './src/server/routes/backupImportRoutes.ts';
 import { integrationRoutes } from './src/server/routes/integrationRoutes.ts';
 import { privateRoutes } from './src/server/routes/privateRoutes.ts';
 import { publicRoutes } from './src/server/routes/publicRoutes.ts';
@@ -32,6 +33,7 @@ async function bootstrapServer() {
   app.use('/api', systemRoutes);
   app.use('/api', publicRoutes);
   app.use('/api/integrations', integrationRoutes);
+  app.use('/api/backup-imports', backupImportRoutes);
   app.use('/api', privateRoutes);
 
   // Qualquer rota /api não encontrada retorna JSON 404

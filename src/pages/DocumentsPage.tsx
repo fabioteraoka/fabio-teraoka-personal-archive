@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Eye, FilePlus2, FileText, Pencil, Trash2, Upload } from 'lucide-react';
+import { Archive, Download, Eye, FilePlus2, FileText, Pencil, Trash2, Upload } from 'lucide-react';
 import { useAuth } from '../components/AuthContext';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
-import { apiRequest } from '../services/apiClient';
+import { NotebooksBrowser } from '../components/NotebooksBrowser';
+import { apiRequest, downloadPrivateBackupObject } from '../services/apiClient';
 import type {
   Category,
   DocumentRecord,
@@ -40,9 +41,17 @@ interface ImporterDescriptor {
   notes: string;
 }
 
-export function DocumentsPage() {
+interface DocumentsPageProps {
+  initialTab?: 'documents' | 'imports' | 'notebooks';
+  onOpenBackupImporter?: () => void;
+}
+
+export function DocumentsPage({
+  initialTab = 'documents',
+  onOpenBackupImporter,
+}: DocumentsPageProps = {}) {
   const { systemStatus } = useAuth();
-  const [activeTab, setActiveTab] = useState<'documents' | 'imports'>('documents');
+  const [activeTab, setActiveTab] = useState<'documents' | 'imports' | 'notebooks'>(initialTab);
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [sources, setSources] = useState<SourceRecord[]>([]);
   const [importers, setImporters] = useState<ImporterDescriptor[]>([]);
@@ -78,6 +87,7 @@ export function DocumentsPage() {
 
   // Viewer & delete state
   const [viewingDoc, setViewingDoc] = useState<DocumentRecord | null>(null);
+  const [loadingDocDetail, setLoadingDocDetail] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<DocumentRecord | null>(null);
   const [deletingDoc, setDeletingDoc] = useState(false);
 
@@ -171,16 +181,38 @@ export function DocumentsPage() {
     setDocModalOpen(true);
   };
 
-  const openEditDoc = (doc: DocumentRecord) => {
-    setEditingDoc(doc);
-    setDocTitle(doc.title);
-    setDocDesc(doc.description ?? '');
-    setDocType(doc.document_type || 'manual');
-    setDocDate(doc.document_date ? doc.document_date.slice(0, 10) : new Date().toISOString().slice(0, 10));
-    setDocContent(doc.original_content ?? '');
-    setDocSummary(doc.summary ?? '');
-    setDocCatId(doc.category_id ?? '');
-    setDocProjId(doc.project_id ?? '');
+  const openViewDoc = async (docItem: DocumentRecord) => {
+    setViewingDoc(docItem);
+    setLoadingDocDetail(true);
+    try {
+      const res = await apiRequest<{ item: DocumentRecord }>(`/api/documents/${docItem.id}`);
+      setViewingDoc(res.item);
+    } catch {
+      // Mantém metadados já carregados se falhar
+    } finally {
+      setLoadingDocDetail(false);
+    }
+  };
+
+  const openEditDoc = async (docItem: DocumentRecord) => {
+    let target = docItem;
+    if (docItem.is_chunked) {
+      try {
+        const res = await apiRequest<{ item: DocumentRecord }>(`/api/documents/${docItem.id}`);
+        target = res.item;
+      } catch {
+        target = docItem;
+      }
+    }
+    setEditingDoc(target);
+    setDocTitle(target.title);
+    setDocDesc(target.description ?? '');
+    setDocType(target.document_type || 'manual');
+    setDocDate(target.document_date ? target.document_date.slice(0, 10) : new Date().toISOString().slice(0, 10));
+    setDocContent(target.original_content ?? '');
+    setDocSummary(target.summary ?? '');
+    setDocCatId(target.category_id ?? '');
+    setDocProjId(target.project_id ?? '');
     setViewingDoc(null);
     setDocModalOpen(true);
   };
@@ -265,6 +297,16 @@ export function DocumentsPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onOpenBackupImporter && (
+            <button
+              type="button"
+              onClick={onOpenBackupImporter}
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 whitespace-nowrap"
+            >
+              <Archive className="h-4 w-4" />
+              <span>Importar backups de IAs</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={openCreateDoc}
@@ -276,16 +318,16 @@ export function DocumentsPage() {
           <button
             type="button"
             onClick={() => setImportOpen(true)}
-            className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 whitespace-nowrap"
+            className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <Upload className="h-4 w-4" />
-            <span>Importar arquivo / fonte</span>
+            <span>Importar arquivo individual</span>
           </button>
         </div>
       </div>
 
       {/* Tabs */}
-      <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
+      <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900">
         <button
           type="button"
           onClick={() => setActiveTab('documents')}
@@ -296,6 +338,17 @@ export function DocumentsPage() {
           }`}
         >
           Documentos ({documents.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('notebooks')}
+          className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            activeTab === 'notebooks'
+              ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-slate-100'
+              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+          }`}
+        >
+          Cadernos NotebookLM
         </button>
         <button
           type="button"
@@ -316,7 +369,9 @@ export function DocumentsPage() {
         </div>
       )}
 
-      {loading ? (
+      {activeTab === 'notebooks' ? (
+        <NotebooksBrowser />
+      ) : loading ? (
         <LoadingState />
       ) : error ? (
         <ErrorState message={error} onRetry={() => void loadData()} />
@@ -354,7 +409,7 @@ export function DocumentsPage() {
                     <td className="px-4 py-3.5">
                       <button
                         type="button"
-                        onClick={() => setViewingDoc(doc)}
+                        onClick={() => void openViewDoc(doc)}
                         className="flex items-start gap-2.5 text-left group"
                       >
                         <FileText className="mt-0.5 h-4 w-4 shrink-0 text-slate-400 group-hover:text-blue-600" />
@@ -387,7 +442,7 @@ export function DocumentsPage() {
                       <div className="inline-flex items-center justify-end gap-1">
                         <button
                           type="button"
-                          onClick={() => setViewingDoc(doc)}
+                          onClick={() => void openViewDoc(doc)}
                           aria-label={`Visualizar documento ${doc.title}`}
                           className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                         >
@@ -395,7 +450,7 @@ export function DocumentsPage() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => openEditDoc(doc)}
+                          onClick={() => void openEditDoc(doc)}
                           aria-label={`Editar documento ${doc.title}`}
                           className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                         >
@@ -487,7 +542,7 @@ export function DocumentsPage() {
                           )}
                         </td>
                         <td className="px-4 py-3.5 text-xs text-slate-600 dark:text-slate-300">
-                          {SOURCE_KIND_LABELS[src.source_kind]}
+                          {SOURCE_KIND_LABELS[src.source_kind] ?? src.source_kind}
                         </td>
                         <td className="px-4 py-3.5 text-xs">
                           <p
@@ -824,10 +879,25 @@ export function DocumentsPage() {
                   </>
                 )}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {viewingDoc.storage_object_key && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadPrivateBackupObject(
+                        viewingDoc.storage_object_key!,
+                        viewingDoc.original_filename || viewingDoc.title
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Baixar original</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => openEditDoc(viewingDoc)}
+                  onClick={() => void openEditDoc(viewingDoc)}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
                   <Pencil className="h-3.5 w-3.5" />
@@ -865,6 +935,12 @@ export function DocumentsPage() {
               </div>
             </dl>
 
+            {viewingDoc.limitation_note && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+                {viewingDoc.limitation_note}
+              </div>
+            )}
+
             {viewingDoc.description && (
               <div>
                 <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">Descrição</p>
@@ -884,9 +960,12 @@ export function DocumentsPage() {
             <div>
               <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                 Conteúdo original preservado
+                {viewingDoc.is_chunked ? ` (${viewingDoc.chunk_count ?? 1} blocos integrais)` : ''}
               </p>
-              {viewingDoc.original_content ? (
-                <pre className="mt-1 max-h-80 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-200 bg-white p-4 font-sans text-sm leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+              {loadingDocDetail ? (
+                <LoadingState label="Carregando conteúdo integral do documento..." />
+              ) : viewingDoc.original_content ? (
+                <pre className="mt-1 max-h-96 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-200 bg-white p-4 font-sans text-sm leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
                   {viewingDoc.original_content}
                 </pre>
               ) : (
